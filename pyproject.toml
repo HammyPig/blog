@@ -1,0 +1,7 @@
+[project]
+name = "blog"
+version = "0.1.0"
+requires-python = "==3.15.2"
+dependencies = [
+    "quarto-cli==1.11.9",
+]
