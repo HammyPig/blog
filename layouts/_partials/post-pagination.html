@@ -1,0 +1,22 @@
+{{- /* Only pages inside a nested section (a series) get prev/next links;
+       standalone posts sitting directly under the top-level section do not. */ -}}
+{{ if ne .CurrentSection.Path .FirstSection.Path }}
+<div class="row">
+    <div class="col-md">
+        {{ with .PrevInSection }}
+        <a href="{{ .RelPermalink }}">
+            <span>{{ T "previous" }}: </span>
+            <span>{{ .Title }}</span>
+        </a>
+        {{ end }}
+    </div>
+    <div class="col-md text-md-end">
+        {{ with .NextInSection }}
+        <a href="{{ .RelPermalink }}">
+            <span>{{ T "next" }}: </span>
+            <span>{{ .Title }}</span>
+        </a>
+        {{ end }}
+    </div>
+</div>
+{{ end }}
