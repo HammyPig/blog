@@ -4,6 +4,10 @@ title = 'James Walden'
 theme = 'not-much'
 ignoreFiles = ['\.qmd$']
 
+[params]
+  theme = 'light'
+  palette = 'eink'
+
 [markup.goldmark.renderer]
   unsafe = true
 
