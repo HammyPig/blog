@@ -2,13 +2,17 @@
 title: "Doctrine 2026"
 icon: "{fab}`docker`"
 date: "2026-09-11"
+format:
+  hugo-md:
+    mermaid-format: svg
 ---
 
 This document serves to describe my current mode of being: how I think, and what that has lead me to do recently.
 
 ## Core
 
-```mermaid
+```{mermaid}
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   A[Reality]
   B[Knowledge]
