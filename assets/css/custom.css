@@ -1,0 +1,33 @@
+/* Site-specific styles, loaded after the theme and Bootstrap (see layouts/_partials/head.html). */
+
+.post-card {
+  display: flex;
+  flex-direction: column;
+  gap: .35rem;
+  padding: 1rem 1.25rem;
+  background-color: var(--bg-variant);
+  border: 1px solid color-mix(in srgb, var(--font-color) 12%, transparent);
+  border-radius: .5rem;
+  transition: border-color .15s ease, transform .15s ease;
+}
+
+.post-card:hover,
+.post-card:focus-within {
+  border-color: var(--primary-variant);
+  transform: translateY(-2px);
+}
+
+.post-card h2 {
+  margin: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .post-card {
+    transition: none;
+  }
+
+  .post-card:hover,
+  .post-card:focus-within {
+    transform: none;
+  }
+}

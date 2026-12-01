@@ -1,0 +1,35 @@
+{{ define "main" }}
+{{ $title := print .Site.Title " | " .Title}}
+{{ if .IsHome }}{{ $title = .Site.Title }}{{ end }}
+<div class="container pt-5">
+    <div class="row mt-5 pt-5">
+        <div class="col-md-12">
+            {{ partial "menu.html" (dict "menuID" "main" "page" .) }}
+            <h1 class="display-3 text-uppercase lh-sm">{{ $title }}</h1>
+            {{ if isset .Params "lead" }}
+            <p class="lead pb-2">
+                <span class="underline">{{ .Params.lead }}</span>
+            </p>
+            {{ end }}
+            <section>
+                {{ .Content }}
+            </section>
+        </div>
+    </div>
+    {{ with site.GetPage "/posts" }}
+    <div class="row row-cols-1 row-cols-md-2 g-3 pb-5">
+      {{ range .Pages }}
+      <div class="col">
+        <article class="post-card h-100 position-relative">
+          <time class="small opacity-75" datetime="{{ .Date | time.Format "2006-01-02T15:04:05-07:00" }}">{{ .Date | time.Format ":date_long" }}</time>
+          <h2 class="h5 list-post-title"><a class="stretched-link" href="{{ .RelPermalink }}">{{ .LinkTitle }}</a></h2>
+          {{ with .Summary | plainify | htmlUnescape | truncate 140 }}
+          <p class="small opacity-75 post-summary">{{ . }}</p>
+          {{ end }}
+        </article>
+      </div>
+      {{ end }}
+    </div>
+    {{ end }}
+</div>
+{{ end }}
