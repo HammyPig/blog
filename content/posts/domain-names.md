@@ -1,5 +1,6 @@
 ---
 title: "Domain Names"
+date: "2025-02-04"
 ---
 
 ## What are Domains

@@ -1,5 +1,6 @@
 ---
 title: "How to Make a Minecraft Server"
+date: "2025-02-04"
 ---
 
 ## Prerequisites
