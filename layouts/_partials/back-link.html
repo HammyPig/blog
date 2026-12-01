@@ -1,0 +1,12 @@
+{{- /* Back link shown at the top of posts and list pages. It points at the
+       parent page, except that anything directly under the top-level section
+       goes back to the home page, since that is where posts are listed. */ -}}
+{{ $target := site.Home }}
+{{ with .Parent }}
+  {{ if and (not .IsHome) (ne .Path $.FirstSection.Path) }}
+    {{ $target = . }}
+  {{ end }}
+{{ end }}
+<p class="small mb-2">
+    <a href="{{ $target.RelPermalink }}">← {{ T "back" }}{{ if not $target.IsHome }}: {{ $target.LinkTitle }}{{ end }}</a>
+</p>
