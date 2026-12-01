@@ -8,6 +8,9 @@ ignoreFiles = ['\.qmd$']
   theme = 'light'
   palette = 'eink'
 
+[page]
+  nextPrevInSectionSortOrder = 'asc'
+
 [markup.goldmark.renderer]
   unsafe = true
 
