@@ -1,6 +1,6 @@
 baseURL = 'https://example.org/'
 locale = 'en-us'
-title = 'My New Hugo Project'
+title = 'James Walden'
 theme = 'not-much'
 ignoreFiles = ['\.qmd$']
 
