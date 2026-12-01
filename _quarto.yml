@@ -1,6 +1,7 @@
 project:
   type: hugo
   output-dir: _rendered
+  lib-dir: content/libs
   preview:
     serve:
       cmd: "hugo serve --source .. --port {port} --bind {host} --navigateToChanged"
