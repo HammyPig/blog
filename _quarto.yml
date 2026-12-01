@@ -1,0 +1,10 @@
+project:
+  type: hugo
+  output-dir: _rendered
+  preview:
+    serve:
+      cmd: "hugo serve --source .. --port {port} --bind {host} --navigateToChanged"
+      ready: "Web Server is available at"
+
+execute:
+  freeze: auto

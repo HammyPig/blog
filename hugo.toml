@@ -2,3 +2,15 @@ baseURL = 'https://example.org/'
 locale = 'en-us'
 title = 'My New Hugo Project'
 theme = 'not-much'
+ignoreFiles = ['\.qmd$']
+
+[markup.goldmark.renderer]
+  unsafe = true
+
+[[module.mounts]]
+  source = 'content'
+  target = 'content'
+
+[[module.mounts]]
+  source = '_rendered/content'
+  target = 'content'
