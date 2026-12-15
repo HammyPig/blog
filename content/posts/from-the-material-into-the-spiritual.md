@@ -1,6 +1,6 @@
 ---
 title: "From the Material into the Spiritual"
-date: "2026-12-26"
+date: "2026-12-16"
 ---
 
 Only very recently did I explore the idea of value. Previously I had viewed the world through a purely materialist lense. People held preferences and acted in accordance to them. Where that preference originated was of no concern, and implicity, was assumed as something randomly attained. There was no good and evil, there were simply opposing preference, adopted innately and then shaped through the river of experience. So any discussion of a utopian ideal was not so much an affirmation of good, but simply an agnostic rally to those whose values aligned.
