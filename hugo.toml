@@ -1,6 +1,7 @@
 baseURL = 'https://example.org/'
 locale = 'en-us'
 title = 'James Walden'
+timeZone = 'Australia/Sydney'
 theme = 'not-much'
 ignoreFiles = ['\.qmd$']
 
