@@ -1,0 +1,272 @@
+---
+title: "The History of BGBL"
+icon: "{fas}`money-bill`"
+date: "2026-12-24"
+claudeGenerated: true
+format:
+  hugo-md:
+    fig-format: svg
+jupyter: python3
+execute:
+  echo: false
+---
+
+```{python}
+from io import StringIO
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+
+def load(ticker):
+    history = yf.Ticker(ticker).history(period="max", auto_adjust=False)
+    # Leave out today, because its price isn't final until the ASX closes
+    history = history[history.index < pd.Timestamp.now("Australia/Sydney").normalize()]
+    # On days without a recorded trade, Yahoo fills in the fund's net asset value
+    # instead of a price. Those rows have no volume.
+    return history[history["Volume"] > 0].tz_localize(None)
+
+
+def total_return(fund):
+    """Growth of $1 with distributions reinvested"""
+    growth = (fund["Close"] + fund["Dividends"]) / fund["Close"].shift()
+    return growth.fillna(1).cumprod()
+
+
+def years_since(date, dates):
+    return (dates - date).days / 365.25
+
+
+def day(date):
+    return f"{date.day} {date:%B %Y}"
+
+
+bgbl, vgs = load("BGBL.AX"), load("VGS.AX")
+close = bgbl["Close"]
+bgbl_start, vgs_start, latest = bgbl.index[0], vgs.index[0], bgbl.index[-1]
+```
+
+```{python}
+# The method is explained in the post Extending a Fund's History
+
+
+def fit(extension, model):
+    """Change an extension's scale and yearly growth to best match the model
+
+    Also gives the amount added to its growth each year.
+    """
+    shared = model.index.intersection(extension.index)
+    ratio = np.log(model[shared] / extension[shared])
+    yearly, scale = np.polyfit(years_since(model.index[0], shared), ratio, 1)
+    line = scale + yearly * years_since(model.index[0], extension.index)
+    return extension * np.exp(line), yearly
+
+
+def add_to_front(fitted, model):
+    return pd.concat([fitted[fitted.index < model.index[0]], model])
+
+
+# The model starts as BGBL's real history, and VGS is the first extension
+bgbl_growth = total_return(bgbl)
+vgs_growth, vgs_added = fit(total_return(vgs), bgbl_growth)
+vgs_ratio = (vgs_growth / bgbl_growth).dropna()
+model = add_to_front(vgs_growth, bgbl_growth)
+
+# US Federal Reserve: US dollars per Australian dollar
+fred = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXUSAL", timeout=60)
+aud_usd = pd.read_csv(StringIO(fred.text), index_col=0, parse_dates=True)["DEXUSAL"].dropna()
+
+# From August 1994 to August 2001, Yahoo lists most of its values a trading day late, and some only
+# repeat the day before. MSCI ACWI and the US market both show which. A few others are wrong.
+LATE = [("1994-08-10", "2001-05-24"), ("2001-07-09", "2001-08-22")]
+WRONG = pd.to_datetime(["2001-03-28", "2001-04-03", "2001-09-17", "2001-09-18", "2001-09-24"])
+
+
+def on_time(index):
+    """Move the late values back a trading day, and leave out the repeated and wrong ones"""
+    dates = index.index.to_series()
+    day_before = dates.shift()
+    for first, last in LATE:
+        dates[first:last] = day_before[first:last]
+    repeated = index.diff().eq(0) & (index.index >= "1994-08-09") & (index.index <= LATE[-1][1])
+    keep = ~(repeated | index.index.isin(WRONG))
+    return index.set_axis(pd.DatetimeIndex(dates))[keep.to_numpy()]
+
+
+# The MSCI World index, without its first three values, which are wrong
+msci = yf.Ticker("^990100-USD-STRD").history(period="max", auto_adjust=False)["Close"]
+msci = on_time(msci.dropna().tz_localize(None)["1972-01-06":])
+
+# Its return with dividends in each year from 1972 to 2025, in per cent
+# https://en.wikipedia.org/wiki/MSCI_World
+WITH_DIVIDENDS = [
+    23.55, -14.51, -24.48, 34.50, 14.71, 5.00, 18.22, 12.67, 27.72, -3.30, 11.27,
+    23.28, 5.77, 41.77, 42.80, 16.76, 23.95, 17.19, -16.52, 18.97, -4.66, 23.13,
+    5.58, 21.32, 14.00, 16.23, 24.80, 25.34, -12.92, -16.52, -19.54, 33.76, 15.25,
+    10.02, 20.65, 9.57, -40.33, 30.79, 12.34, -5.02, 16.54, 27.37, 5.50, -0.32,
+    8.15, 23.07, -8.20, 28.40, 16.50, 22.35, -17.73, 24.42, 19.19, 21.60,
+]
+
+# The index is the second extension. Compare its yearly returns with and without dividends
+# to get the dividends. The median of three years keeps one wrong year from counting.
+year_end = msci.groupby(msci.index.year).last()
+without_dividends = year_end / year_end.shift(fill_value=msci.iloc[0])
+with_dividends = 1 + pd.Series(WITH_DIVIDENDS, range(1972, 2026)) / 100
+dividends = np.log(with_dividends / without_dividends)
+dividends = dividends.rolling(3, center=True, min_periods=1).median()
+
+msci_years = years_since(msci.index[0], msci.index)
+paid = dividends[msci.index.year].to_numpy() * np.diff(msci_years, prepend=0)
+rate_days = msci.index.union(aud_usd.index)
+world = msci * np.exp(paid.cumsum()) / aud_usd.reindex(rate_days).ffill()[msci.index]
+
+# A day's value comes after the ASX has closed, so it counts towards the next weekday
+world.index += pd.offsets.BDay()
+
+# The funds return a little less than the index because of tax and fees
+world, world_added = fit(world, model)
+world_ratio = (world / model).dropna()
+model = add_to_front(world, model)
+
+# The GGBL post starts from this model
+model.rename("growth").to_csv("model.csv", index_label="date", float_format="%.8g")
+
+modelled = model[model.index < bgbl_start] * close[bgbl_start]
+from_msci, from_vgs = modelled[modelled.index < vgs_start], modelled[vgs_start:]
+
+# How much higher the first price would be without the growth added to VGS
+without_added = np.expm1(-vgs_added * years_since(bgbl_start, world.index[:1])[0])
+overlap = years_since(bgbl_start, bgbl.index[-1:])[0]
+
+
+def smooth(ratio):
+    return ratio.rolling(30, center=True).mean().dropna()
+
+
+def accuracy(ratio):
+    """Average miss, largest miss and largest drift"""
+    miss, drift = np.abs(ratio - 1), np.abs(smooth(ratio) - 1)
+    return [f"{value:.1%}" for value in (miss.mean(), miss.max(), drift.max())]
+
+
+vgs_accuracy, world_accuracy = accuracy(vgs_ratio), accuracy(world_ratio)
+worst_day = np.abs(world_ratio - 1).idxmax()
+```
+
+BGBL is the [Betashares Global Shares ETF](https://www.betashares.com.au/fund/global-shares-etf/), which holds more than 1,000 companies across developed markets outside Australia. It only began in May 2023, so this post extends its price back to January 1972, using the method in [Extending a Fund's History](../extending-a-funds-history/).
+
+```{python}
+#| fig-cap: "Price of BGBL in Australian dollars: modelled from the MSCI World index until November 2014 and VGS until May 2023, then actual closing prices. Each gridline is four times the one below, so equal heights are equal percentage changes."
+
+# Colours of the site's eink palette
+SURFACE, INK, TEXT, GRID = "#eeeeee", "#141414", "#303030", "#d4d4d4"
+TEAL, ORANGE = "#00795f", "#b8501f"
+
+plt.rcParams.update({
+    "font.family": ["Helvetica Neue", "Arial", "DejaVu Sans"],
+    "font.size": 11,
+    "text.color": TEXT,
+    "xtick.color": TEXT,
+    "ytick.color": TEXT,
+})
+
+
+def axes():
+    _, ax = plt.subplots(figsize=(7.5, 4.2), facecolor=SURFACE, layout="constrained")
+    ax.set_facecolor(SURFACE)
+    ax.grid(axis="y", color=GRID, linewidth=1)
+    ax.set_axisbelow(True)
+    ax.spines[:].set_visible(False)
+    ax.tick_params(length=0, pad=6)
+    ax.margins(x=0.01)
+    return ax
+
+
+def name_line(ax, name, line, near, offset, weight="normal", color=TEXT):
+    date = line.index[line.index.searchsorted(pd.Timestamp(near))]
+    ax.annotate(
+        name, (date, line[date]),
+        xytext=offset, textcoords="offset points", ha="center", va="center",
+        fontweight=weight, color=color,
+        bbox={"facecolor": SURFACE, "edgecolor": "none", "pad": 2},  # keeps it clear of the lines
+    )
+
+
+def year_ticks(ax, first, step):
+    years = pd.date_range(first, latest, freq="YS")[::step]
+    ax.set_xticks(years, [f"{date:%Y}" for date in years])
+
+
+ax = axes()
+ax.set_yscale("log", base=2)
+ax.plot(from_msci, color=TEAL, linewidth=1.5, solid_joinstyle="round")
+ax.plot(from_vgs, color=ORANGE, linewidth=1.5, solid_joinstyle="round")
+ax.plot(close, color=INK, linewidth=2, solid_joinstyle="round", solid_capstyle="round")
+ax.plot(latest, close[latest], "o", color=INK, markersize=7, clip_on=False)
+ax.annotate(
+    f"${close[latest]:.2f}", (latest, close[latest]),
+    xytext=(9, 0), textcoords="offset points", va="center", fontweight="bold",
+)
+name_line(ax, "Modelled from MSCI World", from_msci, "1991-01-01", (-50, 34))
+name_line(ax, "Modelled from VGS", from_vgs, "2018-06-01", (-46, 19))
+name_line(ax, "Actual", close, "2024-10-01", (-8, 24), "bold")
+ax.set_yticks([0.25, 1, 4, 16, 64], ["$0.25", "$1", "$4", "$16", "$64"])
+ax.minorticks_off()
+year_ticks(ax, "1975", 10)
+plt.show()
+```
+
+The modelled price starts at `{python} f"${from_msci.iloc[0]:.2f}"` on `{python} day(from_msci.index[0])`. The latest price is `{python} f"${close[latest]:.2f}"`, on `{python} day(latest)`.
+
+## How it was extended
+
+- **Real:** BGBL's own closing prices, from May 2023.
+- **Extension A:** VGS, a similar Vanguard fund, from November 2014. Fitting it to BGBL's real history adds `{python} f"{vgs_added:.1%}"` a year to its growth.
+- **Extension B:** the MSCI World index, from January 1972. It's in US dollars and leaves out dividends, so it is converted to Australian dollars and each year's dividends are added. Fitting it to the model, which is now BGBL and VGS together, takes `{python} f"{-world_added:.1%}"` a year off its growth. The funds grow more slowly than the index because of tax and fees.
+
+This makes one compromise with the [method](../extending-a-funds-history/). The index's dividends come from [yearly figures](https://en.wikipedia.org/wiki/MSCI_World) instead of daily ones, so each year's are spread evenly over its days. They are also smoothed over three years, so that one wrong figure doesn't count.
+
+Yahoo Finance has some of the index's daily values wrong, so two things are corrected:
+
+- **Late values are moved back.** From August 1994 to August 2001, most are listed one trading day late. The US market and another index, MSCI ACWI, both show it.
+- **Bad values are left out.** Some in those years only repeat the day before, and eight others, all from before 2002, look wrong.
+
+The modelled prices assume that BGBL paid no distributions, so they grow faster than its real price would have.
+
+## How close are the extensions?
+
+This graph divides each fitted extension by the model it was fitted to, over the days they share. A perfect one would stay at 100%. The method post explains [how to read it](../extending-a-funds-history/#how-accuracy-is-measured).
+
+```{python}
+#| fig-cap: "Each fitted extension divided by the model, with distributions reinvested. Pale lines are each day, and dark lines are 30-day averages. The most extreme days are beyond the edges."
+
+EDGE = 0.02  # how far from 100% the graph goes
+
+ax = axes()
+ax.yaxis.set_major_formatter(lambda y, _: f"{y:.0%}")
+ax.yaxis.set_major_locator(plt.MultipleLocator(0.01))
+ax.axhline(1, color=TEXT, linewidth=1)
+for ratio, color in [(world_ratio, TEAL), (vgs_ratio, ORANGE)]:
+    ax.plot(ratio, color=color, alpha=0.35, linewidth=0.7)
+for ratio, color in [(world_ratio, TEAL), (vgs_ratio, ORANGE)]:
+    ax.plot(smooth(ratio), color=color, linewidth=2.5, solid_joinstyle="round")
+name_line(ax, "MSCI World", smooth(world_ratio), "2018-01-01", (0, 96), color=TEAL)
+name_line(ax, "VGS", smooth(vgs_ratio), "2025-01-15", (-24, 60), color=ORANGE)
+ax.set_ylim(1 - EDGE, 1 + EDGE)
+year_ticks(ax, "2015", 2)
+plt.show()
+```
+
+| Extension | Average miss | Largest miss | Largest drift |
+|:--|--:|--:|--:|
+| VGS | `{python} vgs_accuracy[0]` | `{python} vgs_accuracy[1]` | `{python} vgs_accuracy[2]` |
+| MSCI World index | `{python} world_accuracy[0]` | `{python} world_accuracy[1]` | `{python} world_accuracy[2]` |
+
+The graph leaves out `{python} str((np.abs(world_ratio - 1) > EDGE).sum())` of the index's `{python} f"{len(world_ratio):,}"` days, which were more than `{python} f"{EDGE:.0%}"` away. The largest miss was on `{python} day(worst_day)`, when prices were moving so fast that the gap between closing times in Australia and overseas made a big difference.
+
+Both were fitted to match over these years, so this doesn't show how well they work earlier. The amount added to VGS is the shakier one, because it comes from only `{python} f"{overlap:.1f}"` years. BGBL's lower fee, 0.08% a year against 0.18%, accounts for 0.1 percentage points of it, and the rest may not have held in other years. Without any of it, the 1972 price would be about `{python} f"{without_added:.0%}"` higher.
+
+Nothing here checks the years before November 2014, so they are the least certain.
