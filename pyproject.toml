@@ -3,5 +3,7 @@ name = "blog"
 version = "0.1.0"
 requires-python = "==3.15.2"
 dependencies = [
+    "matplotlib==3.11.2",
     "quarto-cli==1.11.9",
+    "yfinance==1.9.0",
 ]
