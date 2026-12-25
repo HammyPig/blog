@@ -21,6 +21,25 @@
   margin: 0;
 }
 
+.claude-note {
+  display: flex;
+  align-items: center;
+  gap: .85rem;
+  margin: 1rem 0 0;
+  padding: .75rem 1rem;
+  --claude-orange: #d97757; /* the mascot's orange in the CLI */
+  background-color: color-mix(in srgb, var(--claude-orange) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--claude-orange) 45%, transparent);
+  border-radius: .5rem;
+}
+
+.claude-note svg {
+  flex: none;
+  width: 2.4em;
+  height: 1.5em;
+  color: var(--claude-orange);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .post-card {
     transition: none;
