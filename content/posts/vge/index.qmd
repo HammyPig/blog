@@ -1,0 +1,323 @@
+---
+title: "The History of VGE"
+icon: "{fas}`money-bill`"
+date: "2026-12-24"
+claudeGenerated: true
+format:
+  hugo-md:
+    fig-format: svg
+jupyter: python3
+execute:
+  echo: false
+---
+
+```{python}
+from io import BytesIO, StringIO
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+
+def load(ticker):
+    history = yf.Ticker(ticker).history(period="max", auto_adjust=False)
+    # Leave out today, because its price isn't final until the ASX closes
+    history = history[history.index < pd.Timestamp.now("Australia/Sydney").normalize()]
+    # On days without a recorded trade, Yahoo fills in the fund's net asset value
+    # instead of a price. Those rows have no volume.
+    return history[history["Volume"] > 0].tz_localize(None)
+
+
+def total_return(fund):
+    """Growth of $1 with distributions reinvested"""
+    growth = (fund["Close"] + fund["Dividends"]) / fund["Close"].shift()
+    return growth.fillna(1).cumprod()
+
+
+def years_since(date, dates):
+    return (dates - date).days / 365.25
+
+
+def day(date):
+    return f"{date.day} {date:%B %Y}"
+
+
+vge = load("VGE.AX")
+close = vge["Close"]
+vge_start, latest = vge.index[0], vge.index[-1]
+
+# A US mutual fund is priced once a day and never has any volume, so keep every row
+veiex = yf.Ticker("VEIEX").history(period="max", auto_adjust=False).tz_localize(None)
+
+# From 2003 to 2009 Yahoo has a made-up dividend every month. The fund paid one each December.
+# These are from its reports to the SEC, on the days its price fell by that much:
+# https://www.sec.gov/Archives/edgar/data/857489/000093247104001508/internationalequityindex.htm
+# https://www.sec.gov/Archives/edgar/data/857489/000093247105001022/internationalequityindex.htm
+# https://www.sec.gov/Archives/edgar/data/857489/000093247111003011/internationalequity_final.htm
+veiex.loc["2003":"2009", "Dividends"] = 0
+for date, dividend in {
+    "2003-12-19": 0.172, "2004-12-23": 0.259, "2005-12-23": 0.315, "2006-12-21": 0.396,
+    "2007-12-21": 0.587, "2008-12-23": 0.700, "2009-12-23": 0.314,
+}.items():
+    veiex.loc[date, "Dividends"] = dividend
+```
+
+```{python}
+# US Federal Reserve: US dollars per Australian dollar
+fred = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXUSAL", timeout=60)
+aud_usd = pd.read_csv(StringIO(fred.text), index_col=0, parse_dates=True)["DEXUSAL"].dropna()
+
+# Kenneth French's emerging markets return for each month, with dividends, in per cent.
+# He lists it less the interest rate, so add that back. Yearly figures follow the monthly ones.
+french = requests.get(
+    "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/Emerging_5_Factors_CSV.zip",
+    timeout=60,
+)
+french = pd.read_csv(BytesIO(french.content), compression="zip", skiprows=4, index_col=0, dtype=str)
+french = french[french.index.astype(str).str.strip().str.fullmatch(r"\d{6}")].astype(float)
+french = 1 + (french["Mkt-RF"] + french["RF"]) / 100
+
+# Return of the MSCI Emerging Markets index in each year from 1988 to 2025, with dividends, in
+# per cent. https://novelinvestor.com/historical-returns/
+MSCI = [
+    40.43, 64.96, -10.55, 59.91, 11.40, 74.84, -7.32, -5.21, 6.03, -11.59, -25.34, 66.41,
+    -30.61, -2.37, -6.00, 56.28, 25.95, 34.54, 32.55, 39.82, -53.18, 79.02, 19.20, -18.17,
+    18.63, -2.27, -1.82, -14.60, 11.60, 37.75, -14.25, 18.88, 18.69, -2.22, -19.74, 10.27,
+    8.05, 34.36,
+]
+
+
+def levels(growth, start, freq):
+    """Value of $1 at the last weekday of each period, from a period before the first one"""
+    dates = pd.date_range(start, periods=len(growth) + 1, freq=freq)
+    return pd.Series(np.cumprod([1, *growth]), dates)
+
+
+def in_australia(us_dollars):
+    """Convert to Australian dollars. The ASX has closed by then, so use its next weekday."""
+    days = us_dollars.index.union(aud_usd.index)
+    values = us_dollars / aud_usd.reindex(days).ffill()[us_dollars.index]
+    values.index += pd.offsets.BDay()
+    return values
+
+
+# The method is explained in the post Extending a Fund's History
+
+
+def fit(extension, model):
+    """Change an extension's scale and yearly growth to best match the model
+
+    Also gives the amount added to its growth each year.
+    """
+    shared = model.index.intersection(extension.index)
+    ratio = np.log(model[shared] / extension[shared])
+    yearly, scale = np.polyfit(years_since(model.index[0], shared), ratio, 1)
+    line = scale + yearly * years_since(model.index[0], extension.index)
+    return extension * np.exp(line), yearly
+
+
+def add_to_front(fitted, model):
+    return pd.concat([fitted[fitted.index < model.index[0]], model])
+
+
+def on_model_days(figures, model):
+    """Move figures from days the model skips, such as 1 January, to its next day"""
+    figures = figures[figures.index <= model.index[-1]]
+    next_days = model.index[model.index.searchsorted(figures.index)]
+    return figures.set_axis(figures.index.where(figures.index < model.index[0], next_days))
+
+
+def every_weekday(figures):
+    """Spread the growth between figures evenly over the weekdays between them"""
+    days = pd.bdate_range(figures.index[0], figures.index[-1])
+    return np.exp(np.log(figures).reindex(days).interpolate())
+
+
+# The model starts as VGE's real history, and VEIEX is the first extension
+vge_growth = total_return(vge)
+veiex_growth, veiex_added = fit(in_australia(total_return(veiex)), vge_growth)
+veiex_ratio = (veiex_growth / vge_growth).dropna()
+model = add_to_front(veiex_growth, vge_growth)
+veiex_start = model.index[0]
+
+# French's figures are the second. The regression leaves them above the model where they join,
+# which would look like a sudden loss. Scale them to meet the model instead.
+french = on_model_days(in_australia(levels(french, "1989-06", "BME")), model)
+french, french_added = fit(french, model)
+french_ratio = (french / model).dropna()
+too_high = every_weekday(french)[veiex_start] / model.iloc[0] - 1
+french /= 1 + too_high
+model = add_to_front(every_weekday(add_to_front(french, model[:1])), model)
+french_start = model.index[0]
+
+# The MSCI index is the third
+msci = on_model_days(in_australia(levels(1 + np.array(MSCI) / 100, "1987-12", "BYE")), model)
+msci, msci_added = fit(msci, model)
+msci_ratio = (msci / model).dropna()
+model = add_to_front(every_weekday(add_to_front(msci, model[:1])), model)
+
+# Other posts start from this model
+model.rename("growth").to_csv("model.csv", index_label="date", float_format="%.8g")
+
+modelled = model[model.index < vge_start] * close[vge_start]
+from_msci = modelled[:french_start]
+from_french = modelled[french_start:veiex_start]
+from_veiex = modelled[veiex_start:]
+
+
+def smooth(ratio):
+    return ratio.rolling(30, center=True).mean().dropna()
+
+
+def accuracy(ratio):
+    """Average miss and largest miss"""
+    miss = np.abs(ratio - 1)
+    return [f"{value:.1%}" for value in (miss.mean(), miss.max())]
+
+
+veiex_accuracy, french_accuracy, msci_accuracy = map(accuracy, (veiex_ratio, french_ratio, msci_ratio))
+veiex_drift = np.abs(smooth(veiex_ratio) - 1).max()
+
+# Funds that follow MSCI's index, which has South Korea in it
+iem_growth, bemg_growth = total_return(load("IEM.AX")), total_return(load("BEMG.AX"))
+
+
+def yearly_growth(growth, first, last):
+    growth = growth[first:last]
+    return (growth.iloc[-1] / growth.iloc[0]) ** (1 / years_since(growth.index[0], growth.index[-1:])[0]) - 1
+
+
+def total_growth(growth, first):
+    return growth[latest] / growth[first] - 1
+```
+
+VGE is the [Vanguard FTSE Emerging Markets Shares ETF](https://www.morningstar.com.au/investments/security/ASX/VGE), which holds about 5,000 companies in countries such as Taiwan, China and India. [BGBL](../bgbl/) only covers developed markets, and VGE covers most of the rest. VGE began in November 2013, and this post extends its price back to January 1988, using the method in [Extending a Fund's History](../extending-a-funds-history/).
+
+```{python}
+#| fig-cap: "Price of VGE in Australian dollars: modelled from the MSCI Emerging Markets index until July 1989, Kenneth French's figures until May 1994 and VEIEX until November 2013, then actual closing prices. Each gridline is twice the one below, so equal heights are equal percentage changes."
+
+# Colours of the site's eink palette, and a purple that is easy to tell from them
+SURFACE, INK, TEXT, GRID = "#eeeeee", "#141414", "#303030", "#d4d4d4"
+TEAL, ORANGE, PURPLE = "#00795f", "#b8501f", "#6b4fa0"
+
+plt.rcParams.update({
+    "font.family": ["Helvetica Neue", "Arial", "DejaVu Sans"],
+    "font.size": 11,
+    "text.color": TEXT,
+    "xtick.color": TEXT,
+    "ytick.color": TEXT,
+})
+
+
+def axes():
+    _, ax = plt.subplots(figsize=(7.5, 4.2), facecolor=SURFACE, layout="constrained")
+    ax.set_facecolor(SURFACE)
+    ax.grid(axis="y", color=GRID, linewidth=1)
+    ax.set_axisbelow(True)
+    ax.spines[:].set_visible(False)
+    ax.tick_params(length=0, pad=6)
+    ax.margins(x=0.01)
+    return ax
+
+
+def name_line(ax, name, line, near, offset, weight="normal", color=TEXT):
+    date = line.index[line.index.searchsorted(pd.Timestamp(near))]
+    ax.annotate(
+        name, (date, line[date]),
+        xytext=offset, textcoords="offset points", ha="center", va="center",
+        fontweight=weight, color=color,
+        bbox={"facecolor": SURFACE, "edgecolor": "none", "pad": 2},  # keeps it clear of the lines
+    )
+
+
+def year_ticks(ax, first, step):
+    years = pd.date_range(first, latest, freq="YS")[::step]
+    ax.set_xticks(years, [f"{date:%Y}" for date in years])
+
+
+ax = axes()
+ax.set_yscale("log", base=2)
+for line, color in [(from_msci, TEAL), (from_french, PURPLE), (from_veiex, ORANGE)]:
+    ax.plot(line, color=color, linewidth=1.5, solid_joinstyle="round")
+ax.plot(close, color=INK, linewidth=2, solid_joinstyle="round", solid_capstyle="round")
+ax.plot(latest, close[latest], "o", color=INK, markersize=7, clip_on=False)
+ax.annotate(
+    f"${close[latest]:.2f}", (latest, close[latest]),
+    xytext=(9, 0), textcoords="offset points", va="center", fontweight="bold",
+)
+name_line(ax, "MSCI index", from_msci, "1988-10-01", (50, 3))
+name_line(ax, "Kenneth French", from_french, "1992-06-01", (50, -10))
+name_line(ax, "Modelled from VEIEX", from_veiex, "2003-01-01", (0, -30))
+name_line(ax, "Actual", close, "2019-06-01", (0, -30), "bold")
+ax.set_yticks([4, 8, 16, 32, 64], ["$4", "$8", "$16", "$32", "$64"])
+ax.minorticks_off()
+year_ticks(ax, "1990", 5)
+plt.show()
+```
+
+The modelled price starts at `{python} f"${modelled.iloc[0]:.2f}"` on `{python} day(modelled.index[0])`. The latest price is `{python} f"${close[latest]:.2f}"`, on `{python} day(latest)`.
+
+## How it was extended
+
+- **Real:** VGE's own closing prices, from November 2013.
+- **Extension A:** VEIEX, a Vanguard fund in the US, from May 1994. VGE invests through VWO, which is the exchange-traded version of the same fund. Fitting it to VGE's real history takes `{python} f"{-veiex_added:.1%}"` a year off its growth. VGE's higher fee, 0.48% a year against 0.29%, accounts for 0.2 percentage points of that. US tax on the dividends is probably most of the rest.
+- **Extension B:** the return of emerging markets in each month since July 1989, from [Kenneth French's data library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html). Fitting it to the model takes off `{python} f"{-french_added:.1%}"` a year.
+- **Extension C:** the [MSCI Emerging Markets index](https://novelinvestor.com/historical-returns/), using its return in each year from 1988. Fitting it to the model takes off `{python} f"{-msci_added:.1%}"` a year.
+
+This makes two compromises with the [method](../extending-a-funds-history/):
+
+- **French's figures are scaled to meet the model in May 1994.** The regression would leave them `{python} f"{too_high:.0%}"` above the model where they join, which would look like a sudden loss that never happened.
+- **Days before May 1994 are filled in.** French's figures are monthly and the index's are yearly, so the growth between them is spread evenly over the days. Both are fitted using only the days they have figures for.
+
+Yahoo Finance has the wrong dividends for VEIEX from 2003 to 2009, so those come from [the fund's own reports](https://www.sec.gov/Archives/edgar/data/857489/000093247111003011/internationalequity_final.htm) instead.
+
+An older index from the [World Bank's factbooks](https://documents1.worldbank.org/curated/en/372541468766178740/pdf/multi-page.pdf) goes back to the end of 1984, but it isn't used. It counted shares that foreigners couldn't buy, and it grew so much more slowly than the model in the 1990s that fitting it would add about 6% a year to the 1980s.
+
+The modelled prices assume that VGE paid no distributions, so they grow faster than its real price would have.
+
+## How close are the extensions?
+
+This graph divides each fitted extension by the model it was fitted to, over the days they share. A perfect one would stay at 100%. The method post explains [how to read it](../extending-a-funds-history/#how-accuracy-is-measured).
+
+```{python}
+#| fig-cap: "Each fitted extension divided by the model, with distributions reinvested. VEIEX is a 30-day average. The dots are the ends of months for French's figures and the ends of years for the MSCI index."
+
+ax = axes()
+ax.yaxis.set_major_formatter(lambda y, _: f"{y:.0%}")
+ax.yaxis.set_major_locator(plt.MultipleLocator(0.1))
+ax.axhline(1, color=TEXT, linewidth=1)
+ax.plot(french_ratio, color=PURPLE, linewidth=1.5, marker="o", markersize=2, solid_joinstyle="round")
+ax.plot(msci_ratio, color=TEAL, linewidth=2, marker="o", markersize=5, solid_joinstyle="round")
+ax.plot(smooth(veiex_ratio), color=ORANGE, linewidth=2.5, solid_joinstyle="round")
+name_line(ax, "MSCI index", msci_ratio, "1992-12-01", (0, 14), color=TEAL)
+name_line(ax, "Kenneth French", french_ratio, "1996-01-01", (48, 24), color=PURPLE)
+name_line(ax, "VEIEX", smooth(veiex_ratio), "2019-01-01", (0, -26), color=ORANGE)
+ax.margins(y=0.12)
+year_ticks(ax, "1990", 5)
+plt.show()
+```
+
+| Extension | Average miss | Largest miss | Largest drift |
+|:--|--:|--:|--:|
+| VEIEX | `{python} veiex_accuracy[0]` | `{python} veiex_accuracy[1]` | `{python} f"{veiex_drift:.1%}"` |
+| French's figures | `{python} french_accuracy[0]` | `{python} french_accuracy[1]` | – |
+| MSCI index | `{python} msci_accuracy[0]` | `{python} msci_accuracy[1]` | – |
+
+The last two have no figure for drift, because theirs are too far apart to average over 30 days. Their misses are all lasting ones.
+
+VEIEX is by far the closest, because it is nearly the same fund. The other two are much rougher. They have the lasting bend that the method post warns about: VEIEX grew faster than either of them in the late 1990s, when it followed an index of its own, and a little slower since. That makes the years before 1994 a guide to how emerging markets did, and not to what VGE would have cost.
+
+They also look calmer than they were. A fall and recovery within a month doesn't show before 1994, or within a year before July 1989.
+
+## What about South Korea?
+
+Index providers don't agree on which countries are emerging. FTSE, which makes VGE's index, [counts South Korea as developed](https://www.lseg.com/content/dam/ftse-russell/en_us/documents/country-classification/asia-pacific-latest.pdf). Solactive, which makes BGBL's, [counts it as emerging](https://www.betashares.com.au/wp-content/uploads/2023/05/Guideline-Solactive-GBS-Benchmark-Series-BGBL-16Sept26.pdf). Each fund leaves it to the other, so **holding BGBL and VGE means owning no South Korean companies**, such as Samsung.
+
+MSCI counts it as emerging too, so a fund that follows MSCI's index fills the gap. South Korea is [18% of that index](https://www.betashares.com.au/fund/emerging-markets-complex-etf/). Two such funds on the ASX are:
+
+- **IEM,** from iShares, is old enough to compare over VGE's whole history. It returned `{python} f"{yearly_growth(iem_growth, vge_start, latest):.1%}"` a year against `{python} f"{yearly_growth(vge_growth, vge_start, latest):.1%}"` for VGE. VGE was ahead until the end of 2024, with `{python} f"{yearly_growth(vge_growth, vge_start, '2024'):.1%}"` a year against `{python} f"{yearly_growth(iem_growth, vge_start, '2024'):.1%}"`.
+- **BEMG,** from Betashares, only began in August 2025. Since its first recorded trade on `{python} day(bemg_growth.index[0])` it has returned `{python} f"{total_growth(bemg_growth, bemg_growth.index[0]):.0%}"`, against `{python} f"{total_growth(vge_growth, bemg_growth.index[0]):.0%}"` for VGE.
+
+The model does have South Korea in it before 2013. French's figures and MSCI's index both include it, and it was [20% of VEIEX](https://www.sec.gov/Archives/edgar/data/857489/000093247104001508/internationalequityindex.htm) in 2004. VEIEX only moved to FTSE's index [in 2013](https://workplace.vanguard.com/assets/corp/fund_communications/pdf_publish/us-products/fact-sheet/F1865.pdf).
