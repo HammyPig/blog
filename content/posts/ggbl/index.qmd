@@ -1,0 +1,273 @@
+---
+title: "The History of GGBL"
+icon: "{fas}`money-bill`"
+date: "2026-12-24"
+claudeGenerated: true
+format:
+  hugo-md:
+    fig-format: svg
+jupyter: python3
+execute:
+  echo: false
+---
+
+```{python}
+from io import StringIO
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+
+def load(ticker):
+    history = yf.Ticker(ticker).history(period="max", auto_adjust=False)
+    # Leave out today, because its price isn't final until the ASX closes
+    history = history[history.index < pd.Timestamp.now("Australia/Sydney").normalize()]
+    # On days without a recorded trade, Yahoo fills in the fund's net asset value
+    # instead of a price. Those rows have no volume.
+    return history[history["Volume"] > 0].tz_localize(None)
+
+
+def deepest_fall(prices):
+    drawdown = prices / prices.cummax() - 1
+    trough = drawdown.idxmin()
+    return -drawdown[trough], prices[:trough].idxmax(), trough
+
+
+ggbl, gear, ioz = load("GGBL.AX"), load("GEAR.AX"), load("IOZ.AX")
+close = ggbl["Close"]
+
+start, latest, low = close.index[0], close.index[-1], close.idxmin()
+change = close[latest] / close[start] - 1
+fall, peak, trough = deepest_fall(close)
+
+
+def day(date):
+    return f"{date.day} {date:%B %Y}"
+
+
+def price(date):
+    return f"${close[date]:.2f}"
+```
+
+```{python}
+def read_web(url, **options):
+    return pd.read_csv(StringIO(requests.get(url, timeout=60).text), index_col=0, **options)
+
+
+# Reserve Bank of Australia: monthly averages of the cash rate target, or of the
+# rate on 90-day bank bills before the target began in 1990
+rba = read_web("https://www.rba.gov.au/statistics/tables/csv/f1.1-data.csv", skiprows=10)
+rba.index = pd.to_datetime(rba.index, format="%d/%m/%Y")
+interest_rate = rba["FIRMMCRT"].combine_first(rba["FIRMMBAB90"]).dropna() / 100
+
+# Yahoo has 0.03511 for this distribution, but Betashares lists 0.087471
+ggbl.loc["2026-07-01", "Dividends"] = 0.087471
+
+
+def total_return(fund):
+    """Growth of $1 with distributions reinvested"""
+    growth = (fund["Close"] + fund["Dividends"]) / fund["Close"].shift()
+    return growth.fillna(1).cumprod()
+
+
+def years_since(date, dates):
+    return (dates - date).days / 365.25
+
+
+def daily_interest(dates):
+    """Interest since the date before, as a share of the amount borrowed or saved"""
+    rate = interest_rate.reindex(dates.union(interest_rate.index)).bfill().ffill()
+    return rate[dates] * np.diff(years_since(dates[0], dates), prepend=0)
+
+
+def add_to_front(fitted, model):
+    return pd.concat([fitted[fitted.index < model.index[0]], model])
+
+
+def fit_borrowing(fund, shares):
+    """Find the exposure and yearly cost that best match a geared fund's prices
+
+    `shares` is the fund it borrows to hold. The modelled prices cover its whole
+    record, not only the days it shares with the geared fund.
+    """
+    days = fund.index.intersection(shares.index)
+    years = years_since(days[0], shares.index)
+    fitted = shares.index.isin(days)
+
+    share_returns = shares.pct_change().fillna(0)
+    interest = daily_interest(shares.index)
+
+    def attempt(exposure):
+        returns = exposure * share_returns - (exposure - 1) * interest
+        path = np.log1p(returns).cumsum()
+        gap = np.log(fund[days]) - path[days]
+        slope, level = np.polyfit(years[fitted], gap, 1)
+        modelled = path + level + slope * years
+        error = ((np.log(fund[days]) - modelled[days]) ** 2).sum()
+        return error, exposure, -slope, np.exp(modelled)
+
+    attempts = map(attempt, np.arange(1.2, 2.8, 0.002))
+    return min(attempts, key=lambda result: result[0])[1:]
+
+
+# What GGBL holds is the model in the BGBL post, which saves it. Render that post first to
+# bring it up to date.
+shares = pd.read_csv("../bgbl/model.csv", index_col="date", parse_dates=True)["growth"]
+
+ggbl_growth = total_return(ggbl)
+exposure, cost, fitted_growth = fit_borrowing(ggbl_growth, shares)
+ratio = (fitted_growth / ggbl_growth).dropna()
+average = ratio.rolling(30, center=True).mean()
+miss, drift = np.abs(ratio - 1), np.abs(average - 1)
+
+model = add_to_front(fitted_growth, ggbl_growth)
+modelled = model[model.index < start] * close[start]
+
+# Other posts start from this model
+model.rename("growth").to_csv("model.csv", index_label="date", float_format="%.8g")
+
+# Check the method on GEAR, which has real prices to compare with
+gear_growth, ioz_growth = total_return(gear), total_return(ioz)["2014-11-21":]
+_, _, gear_modelled = fit_borrowing(gear_growth[start:], ioz_growth)
+gear_error = np.abs(gear_modelled / gear_growth - 1).dropna()[:start]
+```
+
+GGBL is the [Betashares Wealth Builder Global Shares Geared ETF](https://www.betashares.com.au/fund/global-shares-geared-etf/), which listed on the ASX on 30 September 2025. It holds BGBL, a fund of about 1,300 companies across developed markets, and borrows 30–40% of the value of its assets to hold more of it. Gains and losses are both larger as a result. This post extends its price back to January 1972.
+
+[What Should You Retire On?](../what-to-retire-on/) uses the result, next to BGBL and bonds.
+
+## Price since listing
+
+```{python}
+#| fig-cap: "Daily closing price of GGBL on the ASX, in Australian dollars."
+
+# Colours of the site's eink palette
+SURFACE, INK, TEXT, GRID = "#eeeeee", "#141414", "#303030", "#d4d4d4"
+
+plt.rcParams.update({
+    "font.family": ["Helvetica Neue", "Arial", "DejaVu Sans"],
+    "font.size": 11,
+    "text.color": TEXT,
+    "xtick.color": TEXT,
+    "ytick.color": TEXT,
+})
+
+
+def price_axes():
+    _, ax = plt.subplots(figsize=(7.5, 4.2), facecolor=SURFACE, layout="constrained")
+    ax.set_facecolor(SURFACE)
+    ax.yaxis.set_major_formatter("${x:.0f}")
+    ax.grid(axis="y", color=GRID, linewidth=1)
+    ax.set_axisbelow(True)
+    ax.spines[:].set_visible(False)
+    ax.tick_params(length=0, pad=6)
+    ax.margins(x=0.01)
+    return ax
+
+
+ax = price_axes()
+ax.plot(close, color=INK, linewidth=2, solid_joinstyle="round", solid_capstyle="round")
+ax.plot([low, latest], close[[low, latest]], "o", color=INK, markersize=7, clip_on=False)
+ax.annotate(
+    f"Low {price(low)}, {low.day} {low:%b %Y}", (low, close[low]),
+    xytext=(0, -9), textcoords="offset points", ha="center", va="top",
+)
+ax.annotate(
+    price(latest), (latest, close[latest]),
+    xytext=(9, 0), textcoords="offset points", va="center", fontweight="bold",
+)
+
+ax.set_ylim(bottom=close[low] - 0.9)  # room for the label under the low
+
+months = close.resample("MS").first().index[1:]  # the first month is partial
+months = months[months.month % 2 == 1]
+ax.set_xticks(months, [
+    f"{month:%b\n%Y}" if i == 0 or month.month == 1 else f"{month:%b}"
+    for i, month in enumerate(months)
+])
+
+plt.show()
+```
+
+The price went from `{python} price(start)` on `{python} day(start)` to `{python} price(latest)` on `{python} day(latest)`, a change of `{python} f"{change:+.1%}"`. The deepest fall was `{python} f"{fall:.1%}"`, from `{python} price(peak)` on `{python} day(peak)` to `{python} price(trough)` on `{python} day(trough)`.
+
+Prices are from Yahoo Finance and don't include distributions. Yahoo's record starts on `{python} day(start)`, so the first two weeks of trading are missing. It also has the wrong amount for the July 2026 distribution, so the model uses the one Betashares lists.
+
+## Extending the history
+
+This uses the method in [Extending a Fund's History](../extending-a-funds-history/). The model has two parts:
+
+- **Real:** GGBL's own closing prices, from October 2025.
+- **Extension A:** the model in [The History of BGBL](../bgbl/), from January 1972, with GGBL's borrowing added. BGBL is what GGBL holds, and its model goes back further by using two similar investments.
+
+The borrowing is replayed one day at a time. BGBL's return is multiplied by GGBL's exposure, then interest on the borrowed money and a fixed yearly cost are taken off. Interest follows the Reserve Bank of Australia's cash rate, or the rate on bank bills before that began in 1990. It has changed a lot: it averaged `{python} f"{interest_rate['1989'].mean():.0%}"` in 1989 and `{python} f"{interest_rate['2021'].mean():.1%}"` in 2021.
+
+The exposure and the yearly cost are fitted to GGBL's real prices over the `{python} len(ratio)` days it has traded alongside BGBL. The best match is an exposure of `{python} f"{exposure:.2f}"`, so a 1% move in BGBL moves GGBL by about `{python} f"{exposure:.2f}%"`, and a cost of `{python} f"{cost:.1%}"` a year. Borrowing 30–40% of assets should give an exposure of 1.43 to 1.67, so this is in the expected range.
+
+```{python}
+#| fig-cap: "Price of GGBL in Australian dollars: calculated from the BGBL model until October 2025, then actual closing prices. Each gridline is four times the one below, so equal heights are equal percentage changes."
+
+ORANGE = "#b8501f"
+
+ax = price_axes()
+ax.set_yscale("log", base=2)
+ax.plot(modelled, color=ORANGE, linewidth=1.5, solid_joinstyle="round")
+ax.plot(close, color=INK, linewidth=2, solid_joinstyle="round", solid_capstyle="round")
+ax.plot(latest, close[latest], "o", color=INK, markersize=7, clip_on=False)
+ax.annotate(
+    price(latest), (latest, close[latest]),
+    xytext=(9, 0), textcoords="offset points", va="center", fontweight="bold",
+)
+
+# Name each line next to its middle
+for name, line, offset, side, weight in [
+    ("Modelled from BGBL", modelled, (-10, 44), "right", "normal"),
+    ("Actual", close, (0, 30), "center", "bold"),
+]:
+    middle = line.index[len(line) // 2]
+    ax.annotate(
+        name, (middle, line[middle]),
+        xytext=offset, textcoords="offset points", ha=side, fontweight=weight,
+    )
+
+ax.set_yticks([0.125, 0.5, 2, 8, 32], ["$0.125", "$0.50", "$2", "$8", "$32"])
+ax.set_ylim(0.02, 60)
+new_years = pd.date_range("1975", latest, freq="YS")[::10]
+ax.set_xticks(new_years, [f"{date:%Y}" for date in new_years])
+plt.show()
+```
+
+This makes one compromise with the [method](../extending-a-funds-history/). The interest rates are monthly averages instead of daily ones, so every day uses the rate for its month.
+
+The modelled price starts at `{python} f"${modelled.iloc[0]:.2f}"` on `{python} day(modelled.index[0])`.
+
+The modelled prices assume that GGBL's exposure and yearly cost were always what they have been since it listed, and that it paid no distributions. In a crash like March 2020, the real fund's exposure would have moved around more than that.
+
+## How close is the extension?
+
+This graph divides the fitted extension by GGBL's real history, over the days they share. A perfect one would stay at 100%. The method post explains [how to read it](../extending-a-funds-history/#how-accuracy-is-measured).
+
+```{python}
+#| fig-cap: "The fitted extension divided by GGBL's real history, with distributions reinvested. The pale line is each day, and the dark line is the 30-day average."
+
+ax = price_axes()
+ax.yaxis.set_major_formatter(lambda y, _: f"{y:.0%}")
+ax.yaxis.set_major_locator(plt.MultipleLocator(0.01))
+ax.axhline(1, color=TEXT, linewidth=1)
+ax.plot(ratio, color=ORANGE, alpha=0.35, linewidth=1, solid_joinstyle="round")
+ax.plot(average, color=ORANGE, linewidth=2.5, solid_joinstyle="round", solid_capstyle="round")
+ax.set_xticks(months, [
+    f"{month:%b\n%Y}" if i == 0 or month.month == 1 else f"{month:%b}"
+    for i, month in enumerate(months)
+])
+plt.show()
+```
+
+Its average miss is `{python} f"{miss.mean():.1%}"`, its largest miss is `{python} f"{miss.max():.1%}"` and its largest drift is `{python} f"{drift.max():.1%}"`.
+
+A close match over 14 months doesn't show that the model works over 55 years. To check a longer stretch, the same method was used on GEAR, a Betashares fund that borrows to hold Australian shares and has traded since 2014. It was fitted to the same 14 months, then compared with GEAR's real prices back to November 2014. It was off by `{python} f"{gear_error.mean():.0%}"` on average and `{python} f"{gear_error.iloc[:20].mean():.0%}"` at the start, because it had GEAR growing about 1% a year too fast. GEAR borrows more than GGBL, so the error for GGBL is likely to be smaller. The years before 2014 have no such check, so they are the least certain.
+
+Any mistake in the BGBL model carries into this one too, and the borrowing makes it about `{python} f"{exposure:.1f}"` times larger.
