@@ -1,0 +1,856 @@
+---
+title: "What Should You Retire On?"
+icon: "{fas}`money-bill`"
+date: "2026-12-24"
+claudeGenerated: true
+format:
+  hugo-md:
+    fig-format: svg
+jupyter: python3
+execute:
+  echo: false
+---
+
+```{python}
+import json
+from io import StringIO
+
+import numpy as np
+import pandas as pd
+import requests
+
+
+def read_rba(table):
+    url = f"https://www.rba.gov.au/statistics/tables/csv/{table}-data.csv"
+    data = pd.read_csv(StringIO(requests.get(url, timeout=60).text), index_col=0, skiprows=10)
+    data.index = pd.to_datetime(data.index, format="%d/%m/%Y")
+    return data
+
+
+def years_since(date, dates):
+    return (dates - date).days / 365.25
+
+
+# The models in the BGBL, GGBL and VAF posts, which save them. Render those posts first to
+# bring these up to date.
+bgbl, ggbl, vaf = (
+    pd.read_csv(f"../{post}/model.csv", index_col="date", parse_dates=True)["growth"]
+    for post in ("bgbl", "ggbl", "vaf")
+)
+days = bgbl.index
+latest = days[-1]
+
+
+def on_days(values):
+    return values.reindex(values.index.union(days)).ffill()[days]
+
+
+# Savings earn the cash rate, or the rate on 90-day bank bills before it began in 1990
+rba = read_rba("f1.1")
+interest_rate = rba["FIRMMCRT"].combine_first(rba["FIRMMBAB90"]).dropna() / 100
+daily_rate = interest_rate.reindex(days.union(interest_rate.index)).bfill().ffill()[days]
+savings = (1 + daily_rate * np.diff(years_since(days[0], days), prepend=0)).cumprod()
+
+# Australian consumer price index, at the end of each quarter
+cpi = np.log(read_rba("g1")["GCPIAG"].dropna())
+prices = np.exp(cpi.reindex(cpi.index.union(days)).interpolate("time")[days])
+
+growth = pd.DataFrame({
+    "BGBL": bgbl, "GGBL": on_days(ggbl), "VAF": on_days(vaf), "savings": savings,
+})
+real = growth.div(prices, axis=0)  # buying power
+```
+
+```{python}
+# Everything below works on the first trading day of each month
+months = pd.date_range(days[0], latest, freq="MS")
+monthly = real.iloc[days.searchsorted(months)].set_axis(months)
+
+
+# Every result follows the starts that have had this many years since, so that the same ones are
+# behind all of them
+YEARS = 25
+LONGEST = 30  # only used to show how much the number of years matters
+group = months[:len(months) - 12 * YEARS]
+
+
+def each_month(monthly):
+    """Change in each fund in every month, then blanks for the months after the record ends"""
+    change = (monthly / monthly.shift()).to_numpy()[1:]
+    return np.vstack([change, np.full((12 * LONGEST, change.shape[1]), np.nan)])
+
+
+def follow(mix, monthly=monthly, reset=12):
+    """Buying power of $1 in a mix of funds, with nothing withdrawn
+
+    There is a row for each starting month and a column for each month since, which is blank
+    after the record ends. The mix is reset every 12 months.
+    """
+    parts = np.array([mix.get(fund, 0) for fund in monthly])
+    change = each_month(monthly)
+    start = np.arange(len(monthly) - 1)
+    held = np.tile(parts, (len(start), 1)).astype(float)
+    result = np.ones((len(start), 12 * LONGEST + 1))
+    for month in range(1, 12 * LONGEST + 1):
+        held *= change[start + month - 1]
+        result[:, month] = held.sum(axis=1)
+        if reset and month % reset == 0:
+            held = result[:, month][:, None] * parts
+    return result
+
+
+def cost_so_far(grown):
+    """What $1 of spending in every month has cost, in money invested at the start"""
+    return np.cumsum(1 / grown, axis=1)
+
+
+def lasting_rates(grown, years=YEARS):
+    """Highest yearly withdrawal that leaves the starting buying power, by starting month
+
+    It is a share of the starting amount and rises with inflation. Below zero, the money lost
+    buying power even with nothing withdrawn.
+    """
+    count = len(months) - 12 * years
+    rates = 12 * (1 - 1 / grown[:count, 12 * years]) / cost_so_far(grown)[:count, 12 * years - 1]
+    return pd.Series(rates, months[:count])
+
+
+def balances(grown, rate):
+    """Buying power left in every month, as a share of the start"""
+    left = grown.copy()
+    left[:, 1:] *= 1 - rate / 12 * cost_so_far(grown)[:, :-1]
+    return left
+
+
+def with_bonds(part, shares="BGBL"):
+    return {shares: 1 - part, "VAF": part}
+
+
+PART = 0.4  # the part in bonds of the mix used as an example
+RATE = 0.02  # the yearly withdrawal used as an example
+
+MIXES = (0, 0.2, 0.4, 0.6, 0.8, 1)
+runs = {(shares, part): follow(with_bonds(part, shares)) for shares in ("BGBL", "GGBL") for part in MIXES}
+rates = {held: lasting_rates(grown) for held, grown in runs.items()}
+bgbl_only, ggbl_only, mix = runs["BGBL", 0], runs["GGBL", 0], runs["BGBL", PART]
+mix_rates = rates["BGBL", PART]
+
+# The same in smaller steps, to find the range of mixes that lasts
+STEPS = [step / 20 for step in range(21)]
+step_rates = {
+    shares: {part: lasting_rates(follow(with_bonds(part, shares))) for part in STEPS} for shares in ("BGBL", "GGBL")
+}
+
+
+def parts_lasting(rate, shares="BGBL"):
+    """The parts in VAF that kept their value from every starting month"""
+    return [part for part in STEPS if step_rates[shares][part].min() >= rate]
+
+
+BAD, TYPICAL, GOOD = 0.05, 0.5, 0.95  # one start in 20 did worse than bad or better than good
+
+
+def left_after(held, rate, years=YEARS, count=len(group)):
+    """Buying power left, as a multiple of the start, for the first `count` starting months"""
+    return np.maximum(balances(runs[held], rate)[:count, 12 * years], 0)
+
+
+def after(held, rate, years=YEARS, count=len(group)):
+    """A bad, typical and good result"""
+    return np.quantile(left_after(held, rate, years, count), [BAD, TYPICAL, GOOD])
+
+
+def wins(one, other, rate, fifth, years=YEARS, count=len(group)):
+    """How often one choice was ahead, in the fifth of starting months where the other did worst (0) to best (4)"""
+    first, second = (left_after(held, rate, years, count) for held in (one, other))
+    return (first > second)[pd.qcut(second, 5, labels=False) == fifth].mean()
+
+
+def against(one, other, rate, years=YEARS):
+    """What one choice had left as a multiple of the other, from the same starts"""
+    return left_after(one, rate, years) / left_after(other, rate, years)
+
+
+def ways(years):
+    """How many starts to count: the group, or every start with this many years since"""
+    return len(group), len(months) - 12 * years
+```
+
+```{python}
+def pct(value, digits=1):
+    return f"{value:.{digits}%}".replace("-", "−")
+
+
+def per_year(values, first=None, last=None):
+    values = values[first:last]
+    years = years_since(values.index[0], values.index[-1:])[0]
+    return (values.iloc[-1] / values.iloc[0]) ** (1 / years) - 1
+
+
+def lasted(rates, rate):
+    """How often a withdrawal left the starting buying power, across every starting month"""
+    share = (rates >= rate).mean()
+    if share < 1 and round(share, 2) == 1:
+        return ">99%"
+    return "<1%" if 0 < share < 0.005 else f"{share:.0%}"
+
+
+def always(rates):
+    """Highest withdrawal that kept its value from every starting month, rounded down"""
+    return pct(np.floor(rates.min() * 1000) / 1000) if rates.min() > 0 else "None"
+
+
+def grow_daily(mix):
+    """Buying power of $1 in a mix on every day since 1972, reset every 12 months"""
+    parts = pd.Series(mix).reindex(real.columns, fill_value=0)
+    pieces, value, start = [pd.Series(1.0, days[:1])], 1, 0
+    while start < len(days) - 1:
+        end = min(days.searchsorted(days[start] + pd.DateOffset(years=1)), len(days) - 1)
+        piece = value * (real.iloc[start:end + 1] / real.iloc[start]) @ parts
+        pieces.append(piece.iloc[1:])
+        value, start = piece.iloc[-1], end
+    return pd.concat(pieces)
+```
+
+```{python}
+# Other choices, against the mixes above
+savings_rates = lasting_rates(follow({"BGBL": 1 - PART, "savings": PART}))
+
+# A mix with GGBL against one with BGBL that has the same amount in shares
+EXPOSURE = 1.54  # shares held for each $1 in GGBL, from its post
+geared = rates["GGBL", 0.6]
+matched = lasting_rates(follow(with_bonds(1 - EXPOSURE * 0.4)))
+
+saved_up = follow({"savings": 1})[:len(group)]
+start = np.arange(len(group))
+
+
+def buy_gradually(steps):
+    """Start in savings and move into BGBL in equal steps, one each month"""
+    change = each_month(monthly[["BGBL", "savings"]])
+    shares, waiting = np.zeros(len(group)), np.ones(len(group))
+    result = np.ones((len(group), 12 * YEARS + 1))
+    for month in range(12 * YEARS):
+        moved = waiting / max(steps - month, 1)
+        growth_now = change[start + month]
+        shares, waiting = (shares + moved) * growth_now[:, 0], (waiting - moved) * growth_now[:, 1]
+        result[:, month + 1] = shares + waiting
+    return result
+
+
+GRADUAL = 24  # months taken to buy in, as an example
+runs["gradual"] = buy_gradually(GRADUAL)
+
+
+def gap_rates(grown, gap):
+    """Lasting rates with `gap` months between withdrawals, which wait in savings"""
+    grown, spent = grown[:len(group)], np.arange(12 * YEARS)
+    withdrawn = spent - spent % gap
+    cost = 1 / grown[:, withdrawn] * saved_up[:, withdrawn] / saved_up[:, spent]
+    return pd.Series(12 * (1 - 1 / grown[:, 12 * YEARS]) / cost.sum(axis=1), group)
+
+
+FALL = 0.2  # how far below its high BGBL has to be before the buffer is used
+is_low = (growth["BGBL"] / growth["BGBL"].cummax() < 1 - FALL).to_numpy()[days.searchsorted(months)]
+
+
+def buffer_rates(years):
+    """Lasting rates of BGBL with a cash buffer
+
+    The buffer starts with `years` of spending. It pays for the months when BGBL is low,
+    until it is empty. In other months, BGBL is sold to pay for the month and to fill the
+    buffer again.
+    """
+    grown = bgbl_only[:len(group)]
+    # Both count in months of spending: money invested at the start, and the buffer
+    cost, saved = np.zeros(len(group)), np.zeros(len(group))
+    for month in range(12 * YEARS):
+        low = is_low[start + month] & (month > 0)
+        sale = np.maximum(np.where(low, 1, 1 + 12 * years) - saved, 0)
+        cost += sale / grown[:, month]
+        saved = (saved + sale - 1) * saved_up[:, month + 1] / saved_up[:, month]
+    kept = 1 / grown[:, 12 * YEARS]
+    return pd.Series(12 * (1 - kept) / (cost - saved * kept), group)
+
+
+BUFFER = 5  # years of spending in the buffer
+yearly, buffer = gap_rates(bgbl_only, 12), buffer_rates(BUFFER)
+
+# How much slower GGBL would have to grow each year to only match BGBL
+lead = np.log((1 + per_year(real["GGBL"])) / (1 + per_year(real["BGBL"])))
+```
+
+```{python}
+# Someone with more than they need keeps enough to live on, and never touches the extra
+OVERALL = 0.01  # the withdrawal from all of the money in the example
+LIVING = OVERALL / RATE  # the part of the money needed to live on
+
+
+def with_extra(living, extra):
+    """Buying power left in total, as a share of the start, by what holds each part"""
+    return LIVING * balances(living, RATE) + (1 - LIVING) * extra
+
+
+OPTIONS = {
+    f"All in {1 - PART:.0%} BGBL, {PART:.0%} VAF": balances(mix, OVERALL),
+    "Live on that mix, extra in BGBL": with_extra(mix, bgbl_only),
+    "All in BGBL": balances(bgbl_only, OVERALL),
+    "Live on BGBL, extra in GGBL": with_extra(bgbl_only, ggbl_only),
+}
+# The worst, bad, typical and good result of each
+OPTIONS = {name: np.quantile(left[:len(group), 12 * YEARS], [0, BAD, TYPICAL, GOOD]) for name, left in OPTIONS.items()}
+
+
+def money(share):
+    """What a share of $1 million is worth"""
+    return f"${share:.1f} million" if share >= 0.995 else f"${round(share, 2) * 1e6:,.0f}"
+
+
+# When the starts below the bad line were
+bad_starts = group[left_after(("BGBL", 0), RATE, 20) < after(("BGBL", 0), RATE, 20)[0]]
+at_peak = ((bad_starts >= "1999-12") & (bad_starts <= "2001-02")).sum()
+
+# The best mix of any, and how much BGBL's limit depends on the number of years
+best_mix = max((lasting for steps in step_rates.values() for lasting in steps.values()), key=lambda lasting: lasting.min())
+SHORTER = 20
+by_years = {years: always(lasting_rates(bgbl_only, years)) for years in (SHORTER, LONGEST)}
+```
+
+```{python}
+# Some numbers in the text are typed by hand. Stop the render if the results stop matching them.
+CLAIMS = {
+    "BGBL needs roughly 40–80% in VAF at 2%": 0.3 <= min(parts_lasting(0.02)) <= 0.4 and max(parts_lasting(0.02)) == 0.8,
+    "GGBL on its own loses buying power from some starts with nothing withdrawn": rates["GGBL", 0].min() < 0,
+    "the limit for BGBL is set by September 1987": rates["BGBL", 0].idxmin() == pd.Timestamp("1987-09-01"),
+    "the limits for BGBL with 20–60% in VAF are set by May 2000":
+        all(rates["BGBL", part].idxmin() == pd.Timestamp("2000-05-01") for part in (0.2, 0.4, 0.6)),
+    "no mix with BGBL runs out at 3%":
+        all(left_after(("BGBL", part), 0.03).min() > 0 for part in MIXES),
+    "the record fits two separate periods": (len(months) - 1) // (12 * YEARS) == 2,
+    "cash is worse than bonds": savings_rates.min() < 0.9 * mix_rates.min(),
+    "a buffer helps BGBL, but less than 20% in VAF": rates["BGBL", 0].min() < buffer.min() < rates["BGBL", 0.2].min(),
+    "GGBL with bonds is about the same as BGBL with the same amount in shares": abs(geared.min() - matched.min()) < 0.0015,
+    "withdrawing once a year makes almost no difference": abs(yearly.min() - rates["BGBL", 0].min()) < 0.0005,
+    "however you count, GGBL has worse bad results and better good ones than BGBL":
+        all(np.all((after(("GGBL", 0), RATE, 20, count) - after(("BGBL", 0), RATE, 20, count))[[0, 2]] * [-1, 1] > 0)
+            for count in ways(20)),
+    "however you count, GGBL mostly wins when BGBL does well, and loses when it does badly":
+        all(wins(("GGBL", 0), ("BGBL", 0), RATE, 0, 20, count) < 0.1
+            and wins(("GGBL", 0), ("BGBL", 0), RATE, 4, 20, count) > 0.8 for count in ways(20)),
+    "GGBL never beats BGBL in its worst fifth, and always does in its best":
+        wins(("GGBL", 0), ("BGBL", 0), RATE, 0) == 0 and wins(("GGBL", 0), ("BGBL", 0), RATE, 4) == 1,
+    "however you count, bonds make good results smaller and the worst one better":
+        all(after(("BGBL", PART), RATE, 20, count)[2] < after(("BGBL", 0), RATE, 20, count)[2]
+            and left_after(("BGBL", PART), RATE, 20, count).min() > left_after(("BGBL", 0), RATE, 20, count).min()
+            for count in ways(20)),
+    "over 25 years, BGBL and the mix each win about half the time":
+        0.45 < (against(("BGBL", PART), ("BGBL", 0), RATE) > 1).mean() < 0.55,
+    "neither bonds nor borrowing is consistently better, after any number of years": all(
+        np.quantile(against(one, ("BGBL", 0), rate, years), BAD) < 1 < np.quantile(against(one, ("BGBL", 0), rate, years), GOOD)
+        for one, rate in ((("BGBL", PART), RATE), (("GGBL", 0), RATE)) for years in range(5, YEARS + 1, 5)),
+    "typical results are close": all(
+        abs(after(one, rate)[1] / after(("BGBL", 0), rate)[1] - 1) < 0.1
+        for one, rate in ((("BGBL", PART), RATE), (("GGBL", 0), RATE))),
+    "GGBL usually ends up behind BGBL": (against(("GGBL", 0), ("BGBL", 0), RATE) > 1).mean() < 0.45,
+    "which of BGBL and the mix typically does better depends on how you count":
+        len({after(("BGBL", 0), RATE, 20, count)[1] > after(("BGBL", PART), RATE, 20, count)[1] for count in ways(20)}) == 2,
+    "each option for extra money has a lower worst result and a better good one than the one before":
+        np.all(np.diff([option[0] for option in OPTIONS.values()]) < 0)
+        and np.all(np.diff([option[3] for option in OPTIONS.values()]) > 0),
+    "the options for extra money typically end up close": np.ptp([option[2] for option in OPTIONS.values()]) < 0.1,
+    "the worst start for BGBL at 2% is April 2000": group[left_after(("BGBL", 0), RATE).argmin()] == pd.Timestamp("2000-04-01"),
+    "half of the money in the example is extra": LIVING == 0.5,
+    "buying in over two years leaves the bad result about the same, and the worst one a little better":
+        GRADUAL == 24 and abs(after("gradual", RATE)[0] / after(("BGBL", 0), RATE)[0] - 1) < 0.03
+        and 1 < left_after("gradual", RATE).min() / left_after(("BGBL", 0), RATE).min() < 1.2,
+    "the worst start when buying in over two years is over a year before the worst start otherwise":
+        left_after("gradual", RATE).argmin() + 12 < left_after(("BGBL", 0), RATE).argmin(),
+    "the bad line is mostly people who started around the dot-com peak": at_peak / len(bad_starts) > 0.75,
+    "the other real starts in the explorer are at the peak or low they name": all(
+        monthly["BGBL"][first:last].agg(which) == pd.Timestamp(start) for start, which, first, last in [
+            ("1972-12-01", "idxmax", "1972", "1975"), ("1974-09-01", "idxmin", "1973", "1975"),
+            ("1987-09-01", "idxmax", "1987", "1988"), ("2007-06-01", "idxmax", "2006-06", "2009"),
+            ("2009-04-01", "idxmin", "2007", "2009"), ("2022-01-01", "idxmax", "2021-06", "2022"),
+        ]),
+    "shares lost more than half from December 1972": monthly["BGBL"]["1974-09-01"] / monthly["BGBL"]["1972-12-01"] < 0.5,
+    "the explorer opens with the mix used as an example": PART == 0.4 and RATE == 0.02,
+    "the mix used as an example keeps its value at 2%": mix_rates.min() >= RATE,
+    "GGBL grows faster than BGBL": lead > 0,
+}
+wrong = [claim for claim, holds in CLAIMS.items() if not holds]
+if wrong:
+    raise ValueError("The text no longer matches the results: " + "; ".join(wrong))
+```
+
+```{python}
+# Household spending in each quarter from December 2025 to September 2026, and the part
+# that is actual and imputed rent, in millions of dollars (series A2302254W and A3605681J)
+# https://www.abs.gov.au/statistics/economy/national-accounts/australian-national-accounts-national-income-expenditure-and-product/sep-2026
+SPENDING = [398487, 374822, 387135, 397540]
+HOUSING = [80187, 81271, 82313, 83500]
+
+# On 30 June 2026
+# https://www.abs.gov.au/statistics/people/population/national-state-and-territory-population/jun-2026
+POPULATION = 27_990_860
+
+average_spending = sum(SPENDING) * 1e6 / POPULATION
+average_housing = sum(HOUSING) * 1e6 / POPULATION
+average_owner = average_spending - average_housing
+
+
+def dollars(amount):
+    return f"${round(amount, -2):,.0f}"
+
+
+def needed(spending, rate=RATE):
+    return f"${spending / rate / 1e6:.1f} million"
+```
+
+To live off your investments indefinitely, you have to decide how much to withdraw and what to hold. This post tests mixes of three ASX funds:
+
+- **[BGBL](../bgbl/)** holds shares across developed markets.
+- **[GGBL](../ggbl/)** borrows to hold more of the same shares.
+- **[VAF](../vaf/)** holds Australian government and corporate bonds.
+
+Each link explains how that fund's history was extended back to 1972. Everything here is after inflation.
+
+## Conclusion
+
+**First find how much you can withdraw.** To last indefinitely, your money has to keep its value. This is what did, over every `{python} str(YEARS)`-year period since 1972:
+
+- **Up to `{python} always(rates["BGBL", 0])` a year,** BGBL on its own.
+- **At 2%,** BGBL with roughly 40–80% in VAF.
+- **Above `{python} always(best_mix)`,** nothing.
+
+GGBL on its own sometimes lost value even with nothing withdrawn.
+
+**Then choose how much risk to take.** Bonds narrow the range of outcomes and GGBL widens it, but neither was consistently better than BGBL alone.
+
+At `{python} f"{RATE:.0%}"`, the average Australian needs about `{python} needed(average_spending)`, or `{python} needed(average_owner)` if they own their home. This is one history, mostly modelled and before tax, so check [how far to trust it](#how-far-to-trust-this).
+
+## How much can you withdraw?
+
+```{python}
+GREW = per_year(grow_daily({"BGBL": 1}))
+
+
+def lasting_table():
+    """Highest withdrawal that kept its value from every starting month, for each mix"""
+    print("\n".join([
+        "| | " + " | ".join(f"{part:.0%} VAF" for part in MIXES) + " |",
+        "|:--|" + "--:|" * len(MIXES),
+        *(f"| Rest in {shares} | " + " | ".join(always(rates[shares, part]) for part in MIXES) + " |" for shares in ("BGBL", "GGBL")),
+    ]))
+```
+
+Say you withdraw a percentage of what you start with each year, and only raise it with inflation. At 2%, $1 million gives you $20,000 a year.
+
+If you still have what you started with after `{python} str(YEARS)` years, you're back where you began and could keep going. This is the highest withdrawal that managed that from all `{python} str(len(group))` starting months with `{python} str(YEARS)` years after them, with the mix reset once a year:
+
+```{python}
+#| output: asis
+lasting_table()
+```
+
+A few bad starts set these limits. For BGBL alone, it was September 1987, just before that year's crash. With 20–60% in VAF, it was May 2000, around the dot-com peak. Going over the limit doesn't mean running out: at 3%, every mix with BGBL still had something left after `{python} str(YEARS)` years.
+
+Other choices didn't beat holding more bonds:
+
+- **Cash was worse than bonds.** With `{python} f"{PART:.0%}"` in cash instead of VAF, BGBL's limit was `{python} always(savings_rates)` instead of `{python} always(mix_rates)`.
+- **A cash buffer helped a little.** Keeping `{python} str(BUFFER)` years of spending in cash, to use when BGBL is more than `{python} f"{FALL:.0%}"` below its high, raised its limit from `{python} always(rates["BGBL", 0])` to `{python} always(buffer)`. Holding 20% in VAF raised it to `{python} always(rates["BGBL", 0.2])`.
+- **GGBL with more bonds was about the same as BGBL with fewer.** With the same amount in shares, their limits were `{python} always(geared)` and `{python} always(matched)`.
+- **Withdrawing once a year instead of monthly made almost no difference.**
+
+## How do the mixes compare?
+
+Choosing between mixes takes two charts, because each hides what the other shows:
+
+- **[How much do the outcomes vary?](#how-much-do-the-outcomes-vary)** The first shows each mix in dollars, so you can see what a bad result means for you. But the ranges overlap, so you can't see whether one mix kept beating the other.
+- **[Is one consistently better?](#is-one-consistently-better)** The second divides one mix by the other, from the same starts. If the whole band is above 1×, it won almost every time. But you can't see whether losing meant missing out on a fortune or running short.
+
+They share their settings. "Every start" covers the same `{python} str(len(group))` starting months as above. The other buttons follow one real start until now. Cash earns the Reserve Bank's cash rate, or the 90-day bank bill rate before 1990.
+
+Each line on the charts is double the one below it, so 4× is as far above 1× as ¼× is below it. In dollars, growing from $1 million to $4 million looks much bigger than falling to $250,000. But investments multiply, so one undoes the other: if your money halves, it has to double to recover.
+
+### How much do the outcomes vary?
+
+```{python}
+#| output: asis
+FUNDS = {"BGBL": "BGBL", "GGBL": "GGBL", "VAF": "VAF", "savings": "cash"}
+explorer = {
+    "funds": list(FUNDS.values()), "years": list(range(5, YEARS + 1, 5)), "group": len(group),
+    "first": f"{group[0]:%B %Y}", "last": f"{group[-1]:%B %Y}", "begin": [months[0].year, months[0].month],
+    # Each month's change in buying power, in hundred-thousandths
+    "change": np.round((monthly / monthly.shift())[list(FUNDS)].to_numpy()[1:] * 1e5 - 1e5).astype(int).tolist(),
+}
+print(f"""```{{=html}}
+<script type="application/json" id="mixes-data">{json.dumps(explorer, separators=(",", ":"))}</script>
+```""")
+```
+
+```{=html}
+<div class="mixes" hidden>
+  <div class="controls">
+    <label>Withdraw per year <output class="rate-out"></output><input class="rate" type="range" min="0" max="5" step="0.25" value="2"></label>
+    <div class="pair">
+      <fieldset class="a mix"><legend><i></i>A</legend><div class="split" aria-hidden="true"></div><p class="rest" aria-live="polite"></p>
+        <label class="GGBL">GGBL <output></output><input type="range" min="0" max="100" step="5" value="0"></label>
+        <label class="VAF">VAF <output></output><input type="range" min="0" max="100" step="5" value="0"></label>
+        <label class="cash">Cash <output></output><input type="range" min="0" max="100" step="5" value="0"></label><p class="last"></p></fieldset>
+      <fieldset class="b mix"><legend><i></i>B</legend><div class="split" aria-hidden="true"></div><p class="rest" aria-live="polite"></p>
+        <label class="GGBL">GGBL <output></output><input type="range" min="0" max="100" step="5" value="0"></label>
+        <label class="VAF">VAF <output></output><input type="range" min="0" max="100" step="5" value="40"></label>
+        <label class="cash">Cash <output></output><input type="range" min="0" max="100" step="5" value="0"></label><p class="last"></p></fieldset>
+    </div>
+  </div>
+  <div class="when" role="radiogroup" aria-label="When you started"></div>
+  <p class="title"></p>
+  <p class="note"></p>
+  <p class="read"></p>
+  <svg role="img" aria-label="What $1 million became with mixes A and B. The main numbers are above the chart."></svg>
+</div>
+<noscript><p>This chart needs JavaScript. The main results are below.</p></noscript>
+```
+
+- **Bonds narrow the range.** At `{python} f"{RATE:.0%}"` over `{python} str(YEARS)` years, `{python} f"{PART:.0%}"` in VAF cut a good result from `{python} money(after(("BGBL", 0), RATE)[2])` to `{python} money(after(("BGBL", PART), RATE)[2])`, and raised the worst from `{python} money(left_after(("BGBL", 0), RATE).min())` to `{python} money(left_after(("BGBL", PART), RATE).min())`.
+- **GGBL widens it.** A good result was `{python} money(after(("GGBL", 0), RATE)[2])` against BGBL's `{python} money(after(("BGBL", 0), RATE)[2])`, but a bad one was `{python} money(after(("GGBL", 0), RATE)[0])` against `{python} money(after(("BGBL", 0), RATE)[0])`.
+- **Buying in gradually doesn't avoid the bad results.** Spreading your purchase over two years helps if a crash comes at the start. But someone who began two years earlier finishes buying just as it hits, with everything invested. The bad luck moves to a different start, and you can't know which one is yours. At `{python} f"{RATE:.0%}"`, BGBL's worst result rose from `{python} money(left_after(("BGBL", 0), RATE).min())` to `{python} money(left_after("gradual", RATE).min())`, but a bad one stayed at about `{python} money(after("gradual", RATE)[0])`.
+
+### Is one consistently better?
+
+```{=html}
+<div class="mixes" hidden></div>
+
+<script>
+(() => {
+  const roots = [...document.querySelectorAll('.mixes')], [money, ratio] = roots;
+  const {funds, years, group, first, last, begin, change} = JSON.parse(document.getElementById('mixes-data').textContent);
+  // compute start
+  // Each month's change in buying power for each fund, sent as whole numbers to keep the page small
+  const months = change.map(row => row.map(value => 1 + value / 1e5));
+  const SPAN = 12 * years.at(-1);
+
+  // Follow $1 in a mix from one starting month, reset every 12 months. `cost` is what $1 of spending
+  // in every month so far has cost, in money invested at the start.
+  function follow(parts, start, length) {
+    const grown = new Float64Array(length + 1), cost = new Float64Array(length + 1);
+    let [x, y, z, c] = parts;
+    grown[0] = 1;
+    for (let month = 1; month <= length; month++) {
+      cost[month] = cost[month - 1] + 1 / grown[month - 1];
+      const row = months[start + month - 1];
+      x *= row[0]; y *= row[1]; z *= row[2]; c *= row[3];
+      const total = grown[month] = x + y + z + c;
+      if (month % 12 === 0) { x = total * parts[0]; y = total * parts[1]; z = total * parts[2]; c = total * parts[3]; }
+    }
+    return {grown, cost};
+  }
+
+  const leave = ({grown, cost}, rate) => grown.map((value, month) => Math.max(0, value * (1 - rate / 12 * cost[month])));
+
+  const cache = new Map();
+  function study(parts) {
+    const key = parts.join();
+    if (!cache.has(key)) {
+      if (cache.size > 20) cache.delete(cache.keys().next().value);
+      const runs = Array.from({length: group}, (_, start) => follow(parts, start, SPAN));
+      // Highest yearly withdrawal that leaves the starting amount at the end, from every start
+      const lasts = Math.min(...runs.map(({grown, cost}) => 12 * (1 - 1 / grown[SPAN]) / cost[SPAN]));
+      cache.set(key, {runs, lasts});
+    }
+    return cache.get(key);
+  }
+
+  function quantile(sorted, q) {
+    const place = q * (sorted.length - 1), low = Math.floor(place);
+    return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (place - low);
+  }
+
+  // What was left in every month, from every start in the group
+  const all = (parts, rate) => study(parts).runs.map(run => leave(run, rate));
+
+  // B as a multiple of A in every month. It counts as a million once only A has run out, and as level once both have.
+  const OUT = 1e3;
+  const divide = (b, a) => b.map((value, month) => a[month] > 0 ? value / a[month] : value > 0 ? 1e6 : 1);
+
+  // A bad (5%), typical and good (95%) result in every month, and how often a test was true
+  function spread(lists, test) {
+    return Array.from({length: SPAN + 1}, (_, month) => {
+      const sorted = Float64Array.from(lists, list => list[month]).sort();
+      return [quantile(sorted, .05), quantile(sorted, .5), quantile(sorted, .95), sorted.filter(test).length / group];
+    });
+  }
+
+  // One real start, followed to the end of the record
+  const one = (parts, rate, start) => leave(follow(parts, start, months.length - start), rate);
+  // compute end
+
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const at = (year, month) => (year - begin[0]) * 12 + month - begin[1];
+  const date = index => { const n = begin[0] * 12 + begin[1] - 1 + index; return [Math.floor(n / 12), n % 12]; };
+  const dateText = index => { const [year, month] = date(index); return `${MONTHS[month]} ${year}`; };
+  const CASES = [
+    {name: 'Every start'},
+    {name: '1973 crash', start: at(1972, 12), about: 'just before shares lost more than half their value after inflation'},
+    {name: '1974 low', start: at(1974, 9), about: 'at the bottom of that crash'},
+    {name: '1987 crash', start: at(1987, 9), about: 'the month before the crash'},
+    {name: 'Dot-com', start: at(2000, 4), about: 'the worst month to start withdrawing 2% from BGBL, over 25 years'},
+    {name: '2008 crash', start: at(2007, 6), about: 'at the peak before the financial crisis, in Australian dollars'},
+    {name: '2009 low', start: at(2009, 4), about: 'at the bottom of the financial crisis'},
+    {name: '2022 fall', start: at(2022, 1), about: 'just before shares fell as interest rates rose'},
+  ];
+  const FALLS = [['1973', at(1972, 12), at(1974, 9)], ['1987', at(1987, 9), at(1988, 9)], ['2000', at(2000, 4), at(2003, 3)], ['2008', at(2007, 6), at(2009, 4)], ['2022', at(2022, 1), at(2022, 10)]];
+
+  const NS = 'http://www.w3.org/2000/svg', H = 330, L = 52, R = 22, T = 20, B = 40;
+  const add = (parent, tag, attrs, text) => {
+    const el = parent.appendChild(document.createElementNS(NS, tag));
+    for (const key in attrs) el.setAttribute(key, attrs[key]);
+    if (text !== undefined) el.textContent = text;
+    return el;
+  };
+  const make = (tag, text, props) => Object.assign(document.createElement(tag), {textContent: text}, props);
+  const percent = v => v > 0 && v < .005 ? '<1%' : Math.round(v * 100) + '%';
+  const dollars = v => v <= 0 ? 'ran out' : v < .995 ? `$${v.toFixed(2)}m` : `$${v.toFixed(1)}m`;
+  const times = v => v <= 0 ? 'B ran out' : v >= OUT ? 'A ran out' : `${v.toFixed(v < 9.995 ? 2 : 1)}×`;
+
+  // The second explorer has the same pickers as the first
+  ratio.innerHTML = money.innerHTML;
+  ratio.querySelector('svg').setAttribute('aria-label', 'What mix B had left as a multiple of mix A. The main numbers are above the chart.');
+  roots.forEach((root, n) => root.querySelector('.when').append(...CASES.map(({name}, value) => {
+    const label = make('label', '');
+    label.append(make('input', '', {type: 'radio', name: `when-${n}`, value, checked: !value}), make('span', name));
+    return label;
+  })));
+
+  // Read a mix, and show it. BGBL is whatever the others leave.
+  function mix(root, side, rate) {
+    const box = root.querySelector('.' + side), pick = fund => box.querySelector(`.${fund} input`);
+    const picked = funds.slice(1).map(fund => +pick(fund).value), whole = [100 - picked.reduce((sum, part) => sum + part), ...picked], parts = whole.map(part => part / 100);
+    const held = funds.map((fund, n) => [fund, whole[n]]).filter(([, part]) => part);
+    box.querySelector('.split').replaceChildren(...held.map(([fund, part]) => { const el = make('i', '', {className: fund}); el.style.flex = part; return el; }));
+    box.querySelector('.rest').replaceChildren(make('span', funds[0]), make('b', whole[0] + '%'));
+    for (const fund of funds.slice(1)) box.querySelector(`.${fund} output`).textContent = pick(fund).value + '%';
+    const {lasts} = study(parts), most = (Math.floor(lasts * 1e4) / 100).toFixed(2);
+    box.querySelector('.last').textContent = lasts >= rate ? `Always kept its value, up to ${most}%` : `Didn't always keep its value ${lasts > 0 ? `above ${most}%` : 'at any rate'}`;
+    return parts;
+  }
+
+  // Draw a chart, and return a function that marks a month on it. Each set is a bad, typical and
+  // good line, or a single line for one real start.
+  function chart(root, {sets, colors, ticks, reach, format, tags = [], corners = []}, start) {
+    const svg = root.querySelector('svg'), single = start !== undefined, length = sets[0][0].length - 1;
+    const w = svg.clientWidth, h = single ? H - 14 : H, clip = `mixes-clip-${roots.indexOf(root)}`;
+    const seen = sets.flat().flatMap(line => Array.from(line)), least = Math.min(...seen), most = Math.max(...seen);
+    const low = Math.min(reach[0], ticks.findLast(tick => tick <= least) ?? ticks[0]), high = Math.max(reach[1], ticks.find(tick => tick >= most) ?? ticks.at(-1));
+    const X = month => L + month / length * (w - L - R);
+    const Y = v => T + Math.log(high / Math.max(v, low / 100)) / Math.log(high / low) * (H - T - B);
+    const path = line => Array.from(line, (v, month) => `${X(month).toFixed(1)},${Y(v).toFixed(1)}`);
+
+    svg.replaceChildren(); svg.setAttribute('viewBox', `0 0 ${w} ${h}`); svg.style.height = h + 'px';
+    add(add(svg, 'clipPath', {id: clip}), 'rect', {x: L, y: T - 2, width: w - L - R + 2, height: H - T - B + 4});
+    if (single) for (const [label, from, to] of FALLS) {
+      if (to <= start) continue;
+      const x = X(Math.max(0, from - start)), end = X(to - start);
+      add(svg, 'rect', {x, y: T, width: end - x, height: H - T - B, fill: 'var(--font-color)', opacity: .1});
+      add(svg, 'text', {x: Math.max(L + 13, (x + end) / 2), y: T - 6, 'text-anchor': 'middle'}, label);
+    }
+    for (const v of ticks) {
+      if (v < low || v > high) continue;
+      // Green above 1 and red below, stronger with each doubling, so that a line looks the same on every chart
+      const steps = Math.log2(v), hue = `var(--${steps > 0 ? 'above' : 'below'})`, strength = Math.min(100, 30 + 20 * Math.abs(steps));
+      add(svg, 'line', {x1: L, x2: w - R, y1: Y(v), y2: Y(v), 'stroke-width': 1.25, 'stroke-dasharray': steps ? 'none' : '4 3',
+        style: `stroke:${steps ? `color-mix(in srgb, ${hue} ${strength}%, var(--bg-color))` : 'var(--font-color)'}`});
+      add(svg, 'text', {x: L - 7, y: Y(v) + 4, 'text-anchor': 'end', style: steps ? `fill:${hue}` : 'font-weight:bold'}, format(v));
+    }
+    if (single) {
+      const [year, month] = date(start), step = [1, 2, 5, 10, 20].find(step => length / 12 / step <= w / 75);
+      for (let shown = Math.ceil((year + month / 12) / step) * step; at(shown, 1) - start <= length; shown += step)
+        add(svg, 'text', {x: X(at(shown, 1) - start), y: H - B + 19, 'text-anchor': 'middle'}, shown);
+    } else {
+      for (const year of [0, ...years]) add(svg, 'text', {x: X(12 * year), y: H - B + 19, 'text-anchor': 'middle'}, year);
+      add(svg, 'text', {x: (L + w - R) / 2, y: H - 4, 'text-anchor': 'middle'}, 'Years held');
+    }
+    corners.forEach((text, n) => add(svg, 'text', {x: L + 6, y: n ? H - B - 8 : T + 16}, text));
+
+    const plot = add(svg, 'g', {'clip-path': `url(#${clip})`}), typical = sets.map(set => set[single ? 0 : 1]);
+    sets.forEach((set, n) => {
+      const color = colors[n], line = {fill: 'none', stroke: color, 'stroke-linejoin': 'round'};
+      if (!single) {
+        add(plot, 'polygon', {points: [...path(set[2]), ...path(set[0]).reverse()].join(' '), fill: color, opacity: .1});
+        for (const edge of [set[0], set[2]]) add(plot, 'polyline', {...line, points: path(edge).join(' '), 'stroke-width': 1.1});
+      }
+      // A line stops with a cross where the money ran out
+      const out = typical[n].findIndex(v => v <= 0 || v >= OUT), shown = out < 0 ? typical[n] : typical[n].slice(0, out + 1);
+      add(plot, 'polyline', {...line, points: path(shown).join(' '), 'stroke-width': 2.6});
+      if (out >= 0) add(svg, 'path', {d: `M${X(out) - 5} ${Y(shown.at(-1) > 0 ? high : low) - 5}l10 10m0-10l-10 10`, stroke: color, 'stroke-width': 2.2, fill: 'none'});
+    });
+    if (tags.length) {
+      const ends = typical.map(line => Math.min(Y(low), Y(line.at(-1)))), gap = 14 - Math.abs(ends[0] - ends[1]);
+      ends.forEach((y, n) => add(svg, 'text', {x: w - R + 6, y: y + 4 + (gap > 0 ? (y < ends[1 - n] || (y === ends[1 - n] && !n) ? -gap / 2 : gap / 2) : 0), class: 'tag', style: `fill:${colors[n]}`}, tags[n]));
+    }
+    const cursor = add(svg, 'line', {y1: T, y2: H - B, stroke: 'var(--font-color)', visibility: 'hidden'});
+    svg.monthAt = x => Math.min(length, Math.max(0, Math.round((x - L) / (w - L - R) * length)));
+    return month => {
+      cursor.setAttribute('visibility', month === undefined ? 'hidden' : 'visible');
+      cursor.setAttribute('x1', X(month ?? 0)); cursor.setAttribute('x2', X(month ?? 0));
+    };
+  }
+
+  // Each line on an axis is double the one below it, so that they're evenly spaced
+  const doublings = (from, to) => Array.from({length: to - from + 1}, (_, n) => 2 ** (from + n));
+  const words = (root, name, ...text) => root.querySelector('.' + name).replaceChildren(...text);
+  let probe = () => {};
+
+  function draw() {
+    const percentage = +money.querySelector('.rate').value, rate = percentage / 100;
+    for (const root of roots) words(root, 'rate-out', `${percentage}% ($${(percentage * 1e4).toLocaleString('en-AU')})`);
+    const parts = ['a', 'b'].map(side => roots.map(root => mix(root, side, rate))[0]);
+    const {start, about} = CASES[+money.querySelector('.when :checked').value], single = start !== undefined;
+
+    const left = parts.map(part => single ? [one(part, rate, start)] : all(part, rate));
+    const divided = left[1].map((list, n) => divide(list, left[0][n]));
+    const rows = single ? [] : left.map(lists => spread(lists, v => v < 1)), dividedRows = single ? [] : spread(divided, v => v > 1);
+    const lines = rows => [0, 1, 2].map(n => rows.map(row => row[n]));
+    const sets = single ? left : rows.map(lines), dividedSet = single ? divided : lines(dividedRows), length = dividedSet[0].length - 1;
+
+    const marks = [
+      chart(money, {sets, colors: ['var(--A)', 'var(--B)'], tags: ['A', 'B'], ticks: doublings(-3, 8), reach: [.5, 4], format: v => `$${v}m`}, start),
+      chart(ratio, {sets: [dividedSet], colors: ['var(--B)'], corners: ['B ahead', 'A ahead'], ticks: doublings(-4, 6), reach: [.5, 2], format: v => `${{.5: '½', .25: '¼', .125: '⅛', .0625: '1/16'}[v] ?? v}×`}, start),
+    ];
+    probe = month => {
+      marks.forEach(mark => mark(month));
+      const m = month ?? length, held = m / 12, when = single ? `in ${dateText(start + m)}` : `after ${Number.isInteger(held) ? held : held.toFixed(1)} years`;
+      const line = (name, set, format, share) => {
+        const el = make('span', '');
+        el.append(make('b', name), ` ${when}: `, single ? format(set[0][m]) : `${format(set[1][m])} (${format(set[0][m])} to ${format(set[2][m])}), ${share}`);
+        return el;
+      };
+      words(money, 'read', ...sets.map((set, n) => line('AB'[n], set, dollars, single || `below $1m from ${percent(rows[n][m][3])} of starts`)));
+      words(ratio, 'read', line('B ÷ A', dividedSet, times, single || `B ahead from ${percent(dividedRows[m][3])} of starts`));
+    };
+    probe();
+
+    if (single) {
+      words(money, 'title', `What $1 million became, starting in ${dateText(start)}`);
+      words(money, 'note', `This start was ${about}. The shaded bands are big falls in shares.`);
+      words(ratio, 'title', `B as a multiple of A, starting in ${dateText(start)}`);
+      words(ratio, 'note', `This start was ${about}. Above 1×, B had more. The shaded bands are big falls in shares.`);
+    } else {
+      words(money, 'title', 'What $1 million became, from every start');
+      words(money, 'note', `Thick lines are the typical result. One start in 20 did worse than the lower thin line, and one in 20 did better than the upper one. Starts run from ${first} to ${last}.`);
+      words(ratio, 'title', 'B as a multiple of A, from every start');
+      words(ratio, 'note', `Above 1×, B had more. The thick line is the typical result. One start in 20 was below the lower thin line, and one in 20 was above the upper one.`);
+    }
+  }
+
+  roots.forEach((root, n) => {
+    const svg = root.querySelector('svg'), inputs = [root, roots[1 - n]].map(root => [...root.querySelectorAll('input')]);
+    root.addEventListener('input', event => {
+      // The sliders can't add up to more than 100%, so raising one lowers the others
+      const box = event.target.closest('.mix');
+      if (box) {
+        let spare = 100 - event.target.value;
+        for (const input of box.querySelectorAll('input')) if (input !== event.target) {
+          input.value = Math.min(input.value, spare);
+          spare -= input.value;
+        }
+      }
+      // Keep the other explorer's pickers the same
+      inputs[0].forEach((input, i) => { inputs[1][i].value = input.value; inputs[1][i].checked = input.checked; });
+      draw();
+    });
+    for (const type of ['pointermove', 'pointerdown']) svg.addEventListener(type, event => probe(svg.monthAt(event.clientX - svg.getBoundingClientRect().left)));
+    svg.addEventListener('pointerleave', () => probe());
+    root.hidden = false;
+  });
+  const resized = new ResizeObserver(draw);
+  roots.forEach(root => resized.observe(root));
+  draw();
+})();
+</script>
+```
+
+- **Bonds were a coin toss.** At `{python} f"{RATE:.0%}"`, `{python} f"{PART:.0%}"` in VAF beat BGBL alone from `{python} f"{(against(('BGBL', PART), ('BGBL', 0), RATE) > 1).mean():.0%}"` of starts over `{python} str(YEARS)` years.
+- **GGBL lost when it hurt most.** It beat BGBL from `{python} f"{(against(('GGBL', 0), ('BGBL', 0), RATE) > 1).mean():.0%}"` of starts: always in the fifth where BGBL did best, and never in the fifth where BGBL did worst.
+
+## How much money would you need?
+
+Once you've chosen a mix and how much to withdraw, divide your yearly spending by that percentage:
+
+```{python}
+#| output: asis
+def verdict(rate):
+    """Which mixes with BGBL kept their value at a withdrawal"""
+    parts = parts_lasting(rate)
+    if parts:
+        return f"This kept its value every time with {parts[0]:.0%} to {parts[-1]:.0%} in VAF and the rest in BGBL."
+    best = max(STEPS, key=lambda part: (step_rates["BGBL"][part] >= rate).mean())
+    often = lasted(step_rates["BGBL"][best], rate).replace(">", "more than ")
+    held = f"{best:.0%} in VAF and the rest in BGBL" if best else "BGBL and no VAF"
+    return f"No mix with BGBL kept its value every time. The closest was {held}, which did {often} of the time."
+
+
+verdicts = {f"{step / 4:g}": verdict(step / 400) for step in range(1, 21)}
+print(f"""```{{=html}}
+<div class="needed" hidden>
+<label>Living costs per year <span class="amount">$<input class="cost" type="number" min="0" step="100" value="{round(average_spending, -2):.0f}" inputmode="numeric"></span></label>
+<input class="cost-slider" type="range" min="10000" max="200000" step="1000" aria-label="Living costs per year">
+<label for="needed-rate">Withdraw per year <output class="rate-text"></output></label>
+<input class="rate" id="needed-rate" type="range" min="0.25" max="5" step="0.25" value="{RATE * 100:g}">
+<p aria-live="polite">You'd need <strong class="total"></strong><br><span class="verdict"></span></p>
+</div>
+<script>
+(() => {{
+  const box = document.querySelector('.needed'), find = name => box.querySelector('.' + name);
+  const cost = find('cost'), slider = find('cost-slider'), rate = find('rate'), verdicts = {json.dumps(verdicts)};
+  const show = () => {{
+    const total = Math.max(+cost.value, 0) / (rate.value / 100);
+    find('rate-text').textContent = rate.value + '%';
+    find('total').textContent = total < 999500 ? '$' + (Math.round(total / 1000) * 1000).toLocaleString('en-AU')
+      : '$' + (total / 1e6).toLocaleString('en-AU', {{minimumFractionDigits: 2, maximumFractionDigits: 2}}) + ' million';
+    find('verdict').textContent = verdicts[+rate.value];
+  }};
+  slider.value = cost.value;
+  slider.addEventListener('input', () => {{ cost.value = slider.value; show(); }});
+  cost.addEventListener('input', () => {{ if (cost.value) slider.value = cost.value; show(); }});
+  rate.addEventListener('input', show);
+  box.hidden = false;
+  show();
+}})();
+</script>
+```""")
+```
+
+| | Spending per year | Needed at 2% |
+|:--|--:|--:|
+| Average Australian | `{python} dollars(average_spending)` | `{python} needed(average_spending)` |
+| Average Australian, without housing | `{python} dollars(average_owner)` | `{python} needed(average_owner)` |
+| Comfortable retirement, single homeowner | `{python} dollars(56166)` | `{python} needed(56166)` |
+| Comfortable retirement, homeowner couple | `{python} dollars(78998)` | `{python} needed(78998)` |
+
+The average is [household spending](https://www.abs.gov.au/statistics/economy/national-accounts/australian-national-accounts-national-income-expenditure-and-product/sep-2026) divided by the [population](https://www.abs.gov.au/statistics/people/population/national-state-and-territory-population/jun-2026), children included. The comfortable budgets are from [ASFA](https://moneysmart.gov.au/glossary/asfa-retirement-standard). Its own target for a single person is only $630,000, because that's for retiring at 67, living to about 85 and getting part of the Age Pension.
+
+[Retirement](../retirement/) divides by investment performance instead, which for BGBL is `{python} pct(GREW)` a year. But BGBL only supported `{python} always(rates["BGBL", 0])` every time, because what you sell during a fall isn't there for the recovery.
+
+### Where should extra money go?
+
+At `{python} f"{RATE:.0%}"`, you need `{python} f"{1 / RATE:.0f}"` years of spending. You can take more risk with anything beyond that, because you never have to sell it. Say you have $1 million and spend `{python} dollars(OVERALL * 1e6)` a year, so half of it is extra. This is your total after `{python} str(YEARS)` years:
+
+```{python}
+#| output: asis
+print("| | Worst | Bad (1 in 20) | Typical | Good (1 in 20) |\n|:--|--:|--:|--:|--:|")
+for name, option in OPTIONS.items():
+    print(f"| {name} | " + " | ".join(f"${value:.{1 if value >= 0.995 else 2}f}m" for value in option) + " |")
+```
+
+The extra risk made good results better and bad ones worse, but barely changed the typical one.
+
+## How far to trust this
+
+- **There is only one history.** The starts overlap, and the record only fits two separate periods of `{python} str(YEARS)` years. Percentages of starts aren't odds for the future.
+- **The limits depend on the number of years.** BGBL's is `{python} always(rates["BGBL", 0])` over `{python} str(YEARS)` years, but `{python} by_years[SHORTER]` over `{python} str(SHORTER)` and `{python} by_years[LONGEST]` over `{python} str(LONGEST)`. Going to `{python} str(LONGEST)` would leave out everyone who retired around the dot-com peak.
+- **The bad results are mostly one event.** At `{python} f"{RATE:.0%}"`, `{python} str(at_peak)` of the `{python} str(len(bad_starts))` worst BGBL starts over 20 years were between December 1999 and February 2001, around the dot-com peak.
+- **Typical results depend on how you count.** Whether BGBL or the mix with bonds is ahead changes with the periods you include, so don't choose on it.
+- **Bonds had help that may not come back.** Interest rates fell for most of the years since the early 1980s.
+- **The models have errors.** VAF's is least certain before 1981. GGBL's grew only about `{python} pct(lead)` a year faster than BGBL's, and the same method was about 1% too fast on a similar fund that borrows more.
+- **Tax and brokerage are left out.** Bonds pay most of their return as income, which is taxed every year.

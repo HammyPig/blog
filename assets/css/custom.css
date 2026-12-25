@@ -40,6 +40,280 @@
   color: var(--claude-orange);
 }
 
+/* The sliders for how much money you would need, in the post on what to retire on. */
+.needed:not([hidden]) {
+  display: grid;
+  gap: .3rem;
+  margin: 1.5rem 0;
+  padding: 1rem 1.25rem;
+  border: 1px solid color-mix(in srgb, var(--font-color) 25%, transparent);
+  border-radius: .5rem;
+}
+
+.needed label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.needed output,
+.needed .amount {
+  color: var(--primary);
+  font-weight: bold;
+}
+
+.needed input {
+  font: inherit;
+  color: inherit;
+  accent-color: var(--primary);
+}
+
+.needed input[type=number] {
+  width: 6.5em;
+  padding: .1rem .3rem;
+  text-align: right;
+  background: none;
+  border: 1px solid color-mix(in srgb, var(--font-color) 40%, transparent);
+  border-radius: .25rem;
+}
+
+.needed input[type=range] {
+  width: 100%;
+  margin: 0 0 .6rem;
+}
+
+.needed p {
+  margin: 0;
+}
+
+.needed .total {
+  color: var(--primary);
+  font-size: 1.6em;
+}
+
+/* The chart that compares two mixes, in the same post. */
+.post article .mixes {
+  --BGBL: var(--primary);
+  --GGBL: #b8501f;
+  --VAF: #00795f;
+  --cash: #7a4fa3;
+  --A: var(--primary);
+  --B: #2b6cb0;
+  --above: #256b2a;
+  --below: #b3261e;
+  --rule: color-mix(in srgb, var(--font-color) 20%, transparent);
+  margin: 1.5rem 0;
+}
+
+.dark .post article .mixes,
+.post.dark article .mixes {
+  --GGBL: #e2814f;
+  --VAF: #2fa587;
+  --cash: #b085d4;
+  --B: #6ea8e0;
+  --above: #7cc47f;
+  --below: #f0938a;
+}
+
+.mixes .controls {
+  padding: 1rem 1.25rem;
+  border: 1px solid color-mix(in srgb, var(--font-color) 25%, transparent);
+  border-radius: .5rem;
+}
+
+.mixes .controls label {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.mixes output {
+  color: var(--primary);
+  font-weight: bold;
+}
+
+.mixes input[type=range] {
+  flex: 0 0 100%;
+  width: 100%;
+  margin: 0 0 .6rem;
+  accent-color: var(--primary);
+}
+
+.mixes .GGBL input {
+  accent-color: var(--GGBL);
+}
+
+.mixes .VAF input {
+  accent-color: var(--VAF);
+}
+
+.mixes .cash input {
+  accent-color: var(--cash);
+}
+
+.mixes .pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2rem;
+  margin-top: .4rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--rule);
+}
+
+.mixes fieldset {
+  min-width: 0;
+}
+
+.mixes legend {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  float: none;
+  margin: 0;
+  color: var(--primary);
+  font-size: inherit;
+  font-weight: bold;
+}
+
+.mixes legend i {
+  width: 1.2em;
+  height: 3px;
+}
+
+.mixes .a legend i {
+  background: var(--A);
+}
+
+.mixes .b legend i {
+  background: var(--B);
+}
+
+.mixes .split {
+  display: flex;
+  gap: 2px;
+  height: .7rem;
+  margin: .5rem 0 .4rem;
+}
+
+.mixes .split i {
+  border-radius: 2px;
+}
+
+.mixes .split .BGBL {
+  background: var(--BGBL);
+}
+
+.mixes .split .GGBL {
+  background: var(--GGBL);
+}
+
+.mixes .split .VAF {
+  background: var(--VAF);
+}
+
+.mixes .split .cash {
+  background: var(--cash);
+}
+
+.mixes p {
+  margin: 0 0 .5rem;
+}
+
+.mixes .title,
+.mixes :is(.read, .rest) b {
+  color: var(--primary);
+}
+
+.mixes .title {
+  margin-bottom: .15rem;
+  font-weight: bold;
+}
+
+.mixes .rest {
+  display: flex;
+  justify-content: space-between;
+}
+
+.mixes .last {
+  margin: 0;
+}
+
+.mixes :is(.last, .note, .read) {
+  font-size: .9em;
+}
+
+.mixes .read {
+  font-variant-numeric: tabular-nums;
+}
+
+.mixes .read span {
+  display: block;
+}
+
+.mixes .when {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem;
+  margin: 1.25rem 0;
+}
+
+.mixes .when label {
+  position: relative;
+  cursor: pointer;
+}
+
+.mixes .when input {
+  position: absolute;
+  opacity: 0;
+}
+
+.mixes .when span {
+  display: block;
+  padding: .15rem .55rem;
+  border: 1px solid color-mix(in srgb, var(--font-color) 25%, transparent);
+  border-radius: .5rem;
+  font-size: .85em;
+}
+
+.mixes .when :checked + span {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--bg-color);
+}
+
+.mixes .when :focus-visible + span {
+  outline: 3px solid #3f7cc0;
+  outline-offset: 1px;
+}
+
+.mixes svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+  touch-action: pan-y;
+}
+
+.mixes svg text {
+  fill: var(--font-color);
+  font: 12px "Helvetica Neue", Arial, sans-serif;
+}
+
+.mixes svg .tag {
+  font-size: 13px;
+  font-weight: bold;
+}
+
+@media (max-width: 600px) {
+  .mixes .controls {
+    padding: .7rem .75rem;
+  }
+
+  .mixes .pair {
+    gap: 1rem;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .post-card {
     transition: none;
